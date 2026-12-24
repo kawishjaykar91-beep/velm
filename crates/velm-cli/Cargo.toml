@@ -5,5 +5,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[[bin]]
+name = "velm"
+path = "src/main.rs"
+
 [dependencies]
 velm-core = { path = "../velm-core" }
