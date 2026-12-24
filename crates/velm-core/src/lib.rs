@@ -8,6 +8,7 @@ pub mod op;
 pub mod sha256;
 pub mod types;
 pub mod value;
+pub mod verify;
 
 pub use codec::{
     ChunkType, FileHeader, RawChunk, decode_chunk, decode_header, decode_node_body,
@@ -21,6 +22,7 @@ pub use op::Op;
 pub use sha256::sha256;
 pub use types::{ActorId, LamportClock, NodeHash};
 pub use value::Value;
+pub use verify::{VerifyReport, verify_velm_bytes, verify_velm_bytes_with_limit};
 
 pub const FORMAT_VERSION: u8 = 1;
 pub const MAGIC_BYTES: &[u8; 4] = b"VELM";
