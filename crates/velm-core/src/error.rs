@@ -34,6 +34,10 @@ pub enum VelmError {
         node_lamport: u64,
         parent_lamport: u64,
     },
+    NodeNotFound(NodeHash),
+    InvalidNodePrefix(String),
+    NodePrefixNotFound(String),
+    AmbiguousNodePrefix(String),
 }
 
 impl fmt::Display for VelmError {
@@ -88,6 +92,17 @@ impl fmt::Display for VelmError {
                 f,
                 "lamport order violation: node lamport {node_lamport} must be > parent lamport {parent_lamport}"
             ),
+            Self::NodeNotFound(id) => write!(f, "node not found: {id}"),
+            Self::InvalidNodePrefix(prefix) => write!(
+                f,
+                "invalid node ID prefix `{prefix}`: expected 1..=64 hexadecimal characters"
+            ),
+            Self::NodePrefixNotFound(prefix) => {
+                write!(f, "no node matches ID prefix `{prefix}`")
+            }
+            Self::AmbiguousNodePrefix(prefix) => {
+                write!(f, "node ID prefix `{prefix}` matches multiple nodes")
+            }
         }
     }
 }

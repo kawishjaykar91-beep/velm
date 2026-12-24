@@ -1,6 +1,7 @@
 pub mod codec;
 pub mod crc32;
 pub mod dag;
+pub mod diff;
 pub mod error;
 pub mod node;
 pub mod op;
@@ -13,6 +14,7 @@ pub use codec::{
     decode_velm_file, encode_chunk, encode_header, encode_node_body, encode_velm_file,
 };
 pub use dag::VelmDoc;
+pub use diff::{DiffEntry, diff_states};
 pub use error::VelmError;
 pub use node::ChangeNode;
 pub use op::Op;

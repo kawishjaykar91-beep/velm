@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    ActorId, ChangeNode, LamportClock, NodeHash, Op, Value, VelmError, decode_velm_file,
-    encode_velm_file,
+    ActorId, ChangeNode, DiffEntry, LamportClock, NodeHash, Op, Value, VelmError, decode_velm_file,
+    diff_states, encode_velm_file,
 };
 
 /// In-memory Merkle DAG document container with deterministic LWW-Register state.
@@ -187,6 +187,92 @@ impl VelmDoc {
             doc.insert_node(node)?;
         }
         Ok(doc)
+    }
+
+    /// Returns the transitive ancestor closure (including `targets`) of all target nodes.
+    ///
+    /// Uses an explicit stack to avoid recursion overflow on deep DAGs.
+    pub fn ancestors(&self, targets: &[NodeHash]) -> Result<BTreeSet<NodeHash>, VelmError> {
+        let mut visited = BTreeSet::new();
+        let mut stack = Vec::new();
+
+        for target in targets {
+            if !self.nodes.contains_key(target) {
+                return Err(VelmError::NodeNotFound(*target));
+            }
+            if visited.insert(*target) {
+                stack.push(*target);
+            }
+        }
+
+        while let Some(id) = stack.pop() {
+            if let Some(node) = self.nodes.get(&id) {
+                for parent in &node.parents {
+                    if visited.insert(*parent) {
+                        stack.push(*parent);
+                    }
+                }
+            }
+        }
+
+        Ok(visited)
+    }
+
+    /// Returns a validated sub-document containing only nodes in `self.ancestors(targets)?`.
+    pub fn subdoc_at(&self, targets: &[NodeHash]) -> Result<Self, VelmError> {
+        let ids = self.ancestors(targets)?;
+        let nodes = ids
+            .into_iter()
+            .filter_map(|id| self.nodes.get(&id).map(|node| (id, node.clone())))
+            .collect();
+        Ok(Self { nodes })
+    }
+
+    /// Materializes the exact LWW-Register state visible at `target`.
+    pub fn materialize_at(&self, target: NodeHash) -> Result<BTreeMap<String, Value>, VelmError> {
+        Ok(self.subdoc_at(&[target])?.materialize())
+    }
+
+    /// Computes the state diff between `from` and `to` within this DAG.
+    pub fn diff_nodes(
+        &self,
+        from: NodeHash,
+        to: NodeHash,
+    ) -> Result<BTreeMap<String, DiffEntry>, VelmError> {
+        Ok(diff_states(
+            &self.materialize_at(from)?,
+            &self.materialize_at(to)?,
+        ))
+    }
+
+    /// Computes the materialized state diff from `self` to `other`.
+    pub fn diff_with(&self, other: &Self) -> BTreeMap<String, DiffEntry> {
+        diff_states(&self.materialize(), &other.materialize())
+    }
+
+    /// Resolves a case-insensitive hex prefix (1..=64 ASCII hex chars) to a unique `NodeHash`.
+    pub fn resolve_prefix(&self, hex_prefix: &str) -> Result<NodeHash, VelmError> {
+        let trimmed = hex_prefix.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(VelmError::InvalidNodePrefix(trimmed.to_owned()));
+        }
+
+        let needle = trimmed.to_ascii_lowercase();
+        let mut matched: Option<NodeHash> = None;
+
+        for id in self.nodes.keys() {
+            if id.to_string().starts_with(&needle) {
+                if matched.is_some() {
+                    return Err(VelmError::AmbiguousNodePrefix(needle));
+                }
+                matched = Some(*id);
+            }
+        }
+
+        matched.ok_or(VelmError::NodePrefixNotFound(needle))
     }
 }
 
@@ -566,5 +652,222 @@ mod tests {
                 "trial {trial}: merged doc not idempotent"
             );
         }
+    }
+
+    #[test]
+    fn ancestors_and_subdoc_at_handle_linear_fork_and_merge() {
+        let mut base = VelmDoc::new();
+        let g = base
+            .commit_ops(actor(0x01), vec![set_op("base", Value::I64(1))])
+            .unwrap();
+
+        let mut branch_a = base.clone();
+        let mut branch_b = base;
+        let a1 = branch_a
+            .commit_ops(actor(0x0A), vec![set_op("a", Value::I64(10))])
+            .unwrap();
+        let a2 = branch_a
+            .commit_ops(actor(0x0A), vec![set_op("a", Value::I64(11))])
+            .unwrap();
+        let b1 = branch_b
+            .commit_ops(actor(0x0B), vec![set_op("b", Value::I64(20))])
+            .unwrap();
+
+        let mut merged = branch_a.merge(&branch_b).unwrap();
+        let m = merged.commit_ops(actor(0x0A), vec![]).unwrap();
+
+        assert_eq!(merged.ancestors(&[g]).unwrap(), BTreeSet::from([g]));
+        assert_eq!(
+            merged.ancestors(&[a2]).unwrap(),
+            BTreeSet::from([g, a1, a2])
+        );
+        assert_eq!(merged.ancestors(&[b1]).unwrap(), BTreeSet::from([g, b1]));
+        assert_eq!(
+            merged.ancestors(&[a2, b1]).unwrap(),
+            BTreeSet::from([g, a1, a2, b1])
+        );
+        assert_eq!(
+            merged.ancestors(&[m]).unwrap(),
+            BTreeSet::from([g, a1, a2, b1, m])
+        );
+
+        let sub_a = merged.subdoc_at(&[a2]).unwrap();
+        assert_eq!(sub_a.len(), 3);
+        assert!(sub_a.contains(&a2));
+        assert!(!sub_a.contains(&b1));
+        assert!(!sub_a.contains(&m));
+
+        let sub_m = merged.subdoc_at(&[m]).unwrap();
+        assert_eq!(sub_m, merged);
+
+        let missing = NodeHash::new([0xCC; 32]);
+        assert_eq!(
+            merged.ancestors(&[missing]),
+            Err(VelmError::NodeNotFound(missing))
+        );
+        assert_eq!(
+            merged.subdoc_at(&[g, missing]),
+            Err(VelmError::NodeNotFound(missing))
+        );
+        assert_eq!(
+            merged.materialize_at(missing),
+            Err(VelmError::NodeNotFound(missing))
+        );
+    }
+
+    #[test]
+    fn materialize_at_and_diff_cover_time_travel_and_branches() {
+        let mut base = VelmDoc::new();
+        let n1 = base
+            .commit_ops(
+                actor(0x01),
+                vec![
+                    set_op("keep", Value::Bool(true)),
+                    set_op("status", Value::Utf8String("draft".to_owned())),
+                    set_op("temp", Value::I64(1)),
+                ],
+            )
+            .unwrap();
+        let n2 = base
+            .commit_ops(
+                actor(0x01),
+                vec![
+                    set_op("status", Value::Utf8String("review".to_owned())),
+                    del_op("temp"),
+                    set_op("added", Value::Null),
+                ],
+            )
+            .unwrap();
+
+        let s1 = base.materialize_at(n1).unwrap();
+        assert_eq!(s1.get("status"), Some(&Value::Utf8String("draft".to_owned())));
+        assert_eq!(s1.get("temp"), Some(&Value::I64(1)));
+        assert!(!s1.contains_key("added"));
+
+        let s2 = base.materialize_at(n2).unwrap();
+        assert_eq!(
+            s2.get("status"),
+            Some(&Value::Utf8String("review".to_owned()))
+        );
+        assert!(!s2.contains_key("temp"));
+        assert_eq!(s2.get("added"), Some(&Value::Null));
+
+        // diff_states & diff_nodes: Added, Removed, Changed, unchanged omitted.
+        let diff = base.diff_nodes(n1, n2).unwrap();
+        assert_eq!(diff.len(), 3);
+        assert!(!diff.contains_key("keep"));
+        assert_eq!(diff.get("added"), Some(&DiffEntry::Added(Value::Null)));
+        assert_eq!(diff.get("temp"), Some(&DiffEntry::Removed(Value::I64(1))));
+        assert_eq!(
+            diff.get("status"),
+            Some(&DiffEntry::Changed {
+                before: Value::Utf8String("draft".to_owned()),
+                after: Value::Utf8String("review".to_owned()),
+            })
+        );
+        assert!(base.diff_nodes(n2, n2).unwrap().is_empty());
+
+        // Separate concurrent branches before merge.
+        let mut branch_a = base.clone();
+        let mut branch_b = base;
+        let ha = branch_a
+            .commit_ops(
+                actor(0x0A),
+                vec![set_op("owner", Value::Utf8String("alice".to_owned()))],
+            )
+            .unwrap();
+        let hb = branch_b
+            .commit_ops(
+                actor(0x0B),
+                vec![set_op("owner", Value::Utf8String("bob".to_owned()))],
+            )
+            .unwrap();
+
+        let cross_doc = branch_a.diff_with(&branch_b);
+        assert_eq!(
+            cross_doc.get("owner"),
+            Some(&DiffEntry::Changed {
+                before: Value::Utf8String("alice".to_owned()),
+                after: Value::Utf8String("bob".to_owned()),
+            })
+        );
+
+        let merged = branch_a.merge(&branch_b).unwrap();
+        assert_eq!(
+            merged.materialize_at(ha).unwrap().get("owner"),
+            Some(&Value::Utf8String("alice".to_owned()))
+        );
+        assert_eq!(
+            merged.materialize_at(hb).unwrap().get("owner"),
+            Some(&Value::Utf8String("bob".to_owned()))
+        );
+        assert_eq!(merged.diff_nodes(ha, hb).unwrap(), cross_doc);
+    }
+
+    #[test]
+    fn resolve_prefix_handles_exact_short_case_and_errors() {
+        let mut doc = VelmDoc::new();
+        let a = actor(0x01);
+
+        // Build enough nodes that at least two share their first hex character (pigeonhole: 17 > 16).
+        let mut ids = Vec::new();
+        for i in 0..18i64 {
+            let id = doc
+                .commit_ops(a, vec![set_op("i", Value::I64(i))])
+                .unwrap();
+            ids.push(id);
+        }
+
+        let target = ids[0];
+        let full = target.to_string();
+        let upper_short = full[..8].to_ascii_uppercase();
+
+        assert_eq!(doc.resolve_prefix(&full), Ok(target));
+        assert_eq!(doc.resolve_prefix(&format!("  {upper_short}  ")), Ok(target));
+
+        // Find a guaranteed 1-char shared prefix across two distinct nodes.
+        let mut shared_prefix = None;
+        for (i, id_a) in ids.iter().enumerate() {
+            let hex_a = id_a.to_string();
+            for id_b in &ids[i + 1..] {
+                let hex_b = id_b.to_string();
+                if hex_a.as_bytes()[0] == hex_b.as_bytes()[0] {
+                    shared_prefix = Some(hex_a[..1].to_owned());
+                    break;
+                }
+            }
+            if shared_prefix.is_some() {
+                break;
+            }
+        }
+        let ambig = shared_prefix.expect("18 hashes must share a 1-char hex prefix");
+        assert_eq!(
+            doc.resolve_prefix(&ambig),
+            Err(VelmError::AmbiguousNodePrefix(ambig))
+        );
+
+        let missing = "f".repeat(64);
+        assert_eq!(
+            doc.resolve_prefix(&missing),
+            Err(VelmError::NodePrefixNotFound(missing))
+        );
+
+        assert_eq!(
+            doc.resolve_prefix(""),
+            Err(VelmError::InvalidNodePrefix(String::new()))
+        );
+        assert_eq!(
+            doc.resolve_prefix("   "),
+            Err(VelmError::InvalidNodePrefix(String::new()))
+        );
+        assert_eq!(
+            doc.resolve_prefix("zzzz"),
+            Err(VelmError::InvalidNodePrefix("zzzz".to_owned()))
+        );
+        let too_long = "a".repeat(65);
+        assert_eq!(
+            doc.resolve_prefix(&too_long),
+            Err(VelmError::InvalidNodePrefix(too_long))
+        );
     }
 }
