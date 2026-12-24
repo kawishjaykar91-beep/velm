@@ -1,5 +1,19 @@
+pub mod error;
+pub mod node;
+pub mod op;
+pub mod types;
+pub mod value;
+
+pub use error::VelmError;
+pub use node::ChangeNode;
+pub use op::Op;
+pub use types::{ActorId, LamportClock, NodeHash};
+pub use value::Value;
+
 pub const FORMAT_VERSION: u8 = 1;
 pub const MAGIC_BYTES: &[u8; 4] = b"VELM";
+pub const HEADER_LEN: usize = 16;
+pub const DEFAULT_MAX_CHUNK_BYTES: u32 = 64 * 1024 * 1024;
 
 #[cfg(test)]
 mod tests {
@@ -9,6 +23,8 @@ mod tests {
     fn format_constants_match_v0_1_stub() {
         assert_eq!(FORMAT_VERSION, 1);
         assert_eq!(MAGIC_BYTES, b"VELM");
+        assert_eq!(HEADER_LEN, 16);
+        assert_eq!(DEFAULT_MAX_CHUNK_BYTES, 67_108_864);
 
         let mut header_prefix = [0u8; 5];
         header_prefix[..4].copy_from_slice(MAGIC_BYTES);
