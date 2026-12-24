@@ -43,7 +43,7 @@ fn run_cli(args: &[&str]) -> Output {
     Command::new(BIN)
         .args(args)
         .output()
-        .expect("execute velm-cli")
+        .expect("execute velm")
 }
 
 fn assert_ok(args: &[&str]) -> String {
@@ -65,9 +65,14 @@ fn version_and_help_flags() {
     assert_eq!(assert_ok(&["-V"]).trim(), "velm 0.1.0-dev (format v1)");
 
     let help = assert_ok(&["--help"]);
-    assert!(help.contains("create <path>"));
-    assert!(help.contains("merge <file_a> <file_b> -o <output>"));
+    assert!(help.contains("velm create <path>"));
+    assert!(help.contains("velm show <path> [--at <node-prefix>]"));
+    assert!(help.contains("velm history <path> [--limit <n>] [--reverse]"));
+    assert!(help.contains("velm diff <file_a> <file_b>"));
+    assert!(help.contains("velm diff <path> --from <prefix_a> --to <prefix_b>"));
+    assert!(help.contains("velm merge <file_a> <file_b> -o <output>"));
     assert!(help.contains("--type null"));
+    assert!(!help.contains("velm-cli"));
 
     let no_args = assert_ok(&[]);
     assert!(no_args.contains("Usage:"));
@@ -228,4 +233,281 @@ fn error_handling_for_existing_create_corrupt_file_and_bad_args() {
     let bad_merge = run_cli(&["merge", corrupt_s, doc_s, "-o", merge_out.to_str().unwrap()]);
     assert!(!bad_merge.status.success());
     assert!(String::from_utf8_lossy(&bad_merge.stderr).contains("CRC-32 mismatch"));
+}
+
+#[test]
+fn history_empty_linear_fork_merge_reverse_and_limit() {
+    let tmp = TempDir::new("history");
+    let base = tmp.file("base.velm");
+    let branch_a = tmp.file("branch_a.velm");
+    let branch_b = tmp.file("branch_b.velm");
+    let merged = tmp.file("merged.velm");
+
+    let base_s = base.to_str().unwrap();
+    let a_s = branch_a.to_str().unwrap();
+    let b_s = branch_b.to_str().unwrap();
+    let m_s = merged.to_str().unwrap();
+
+    assert_ok(&["create", base_s]);
+    assert_eq!(assert_ok(&["history", base_s]).trim(), "(no history)");
+
+    let h1 = assert_ok(&[
+        "set",
+        base_s,
+        "title",
+        "v1",
+        "--actor",
+        "01010101010101010101010101010101",
+    ]);
+    let h2 = assert_ok(&[
+        "set",
+        base_s,
+        "count",
+        "10",
+        "--type",
+        "i64",
+        "--actor",
+        "01010101010101010101010101010101",
+    ]);
+    let h3 = assert_ok(&[
+        "del",
+        base_s,
+        "count",
+        "--actor",
+        "01010101010101010101010101010101",
+    ]);
+    let id1 = &h1.trim()[..12];
+    let id2 = &h2.trim()[..12];
+    let id3 = &h3.trim()[..12];
+
+    // Default order: newest-first.
+    let hist = assert_ok(&["history", base_s]);
+    let header_lines: Vec<&str> = hist.lines().filter(|l| l.contains("lamport=")).collect();
+    assert_eq!(header_lines.len(), 3, "expected 3 entries:\n{hist}");
+    assert!(header_lines[0].starts_with(id3), "expected h3 first:\n{hist}");
+    assert!(header_lines[1].starts_with(id2), "expected h2 second:\n{hist}");
+    assert!(header_lines[2].starts_with(id1), "expected h1 third:\n{hist}");
+    assert!(hist.contains("[HEAD]"));
+    assert!(hist.contains("[ROOT]"));
+    assert!(hist.contains("parents: none"));
+    assert!(hist.contains("SET title = \"v1\""));
+    assert!(hist.contains("SET count = 10"));
+    assert!(hist.contains("DEL count"));
+
+    // --reverse: oldest-first.
+    let rev = assert_ok(&["history", base_s, "--reverse"]);
+    let rev_headers: Vec<&str> = rev.lines().filter(|l| l.contains("lamport=")).collect();
+    assert_eq!(rev_headers.len(), 3);
+    assert!(rev_headers[0].starts_with(id1), "expected h1 first:\n{rev}");
+    assert!(rev_headers[1].starts_with(id2), "expected h2 second:\n{rev}");
+    assert!(rev_headers[2].starts_with(id3), "expected h3 third:\n{rev}");
+
+    // --limit 2: newest two commit entries only (id1 may still appear in id2's `parents:` line).
+    let limited = assert_ok(&["history", base_s, "--limit", "2"]);
+    let limited_headers: Vec<&str> = limited.lines().filter(|l| l.contains("lamport=")).collect();
+    assert_eq!(limited_headers.len(), 2, "expected 2 entries:\n{limited}");
+    assert!(limited_headers[0].starts_with(id3));
+    assert!(limited_headers[1].starts_with(id2));
+    assert!(!limited_headers.iter().any(|l| l.starts_with(id1)));
+
+    // Invalid --limit values.
+    let zero_limit = run_cli(&["history", base_s, "--limit", "0"]);
+    assert!(!zero_limit.status.success());
+    assert!(String::from_utf8_lossy(&zero_limit.stderr).contains("must be >= 1"));
+
+    let bad_limit = run_cli(&["history", base_s, "--limit", "abc"]);
+    assert!(!bad_limit.status.success());
+    assert!(String::from_utf8_lossy(&bad_limit.stderr).contains("invalid --limit"));
+
+    // Fork + merge shows both branch heads and a 2-parent merge node.
+    fs::copy(&base, &branch_a).unwrap();
+    fs::copy(&base, &branch_b).unwrap();
+    let ha = assert_ok(&[
+        "set",
+        a_s,
+        "a",
+        "1",
+        "--actor",
+        "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+    ]);
+    let hb = assert_ok(&[
+        "set",
+        b_s,
+        "b",
+        "2",
+        "--actor",
+        "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+    ]);
+    assert_ok(&["merge", a_s, b_s, "-o", m_s]);
+
+    let merged_hist = assert_ok(&["history", m_s]);
+    assert_eq!(merged_hist.matches("[HEAD]").count(), 2);
+    assert!(merged_hist.contains(&ha.trim()[..12]));
+    assert!(merged_hist.contains(&hb.trim()[..12]));
+}
+
+#[test]
+fn show_at_time_travel_and_prefix_errors() {
+    let tmp = TempDir::new("show_at");
+    let doc = tmp.file("doc.velm");
+    let doc_s = doc.to_str().unwrap();
+    let actor = "0102030405060708090a0b0c0d0e0f10";
+
+    assert_ok(&["create", doc_s]);
+    assert_ok(&["set", doc_s, "status", "draft", "--actor", actor]);
+    let h2 = assert_ok(&["set", doc_s, "temp", "v1", "--actor", actor]);
+    let h3 = assert_ok(&["set", doc_s, "status", "final", "--actor", actor]);
+    assert_ok(&["del", doc_s, "temp", "--actor", actor]);
+
+    // Uppercase short prefix at h2.
+    let p2 = h2.trim()[..10].to_ascii_uppercase();
+    assert_eq!(
+        assert_ok(&["show", doc_s, "--at", &p2]),
+        "status = \"draft\"\ntemp = \"v1\"\n"
+    );
+
+    // Short prefix at h3.
+    let p3 = &h3.trim()[..10];
+    assert_eq!(
+        assert_ok(&["show", doc_s, "--at", p3]),
+        "status = \"final\"\ntemp = \"v1\"\n"
+    );
+
+    // Current head omits deleted key.
+    assert_eq!(assert_ok(&["show", doc_s]), "status = \"final\"\n");
+
+    // Prefix errors.
+    let missing = run_cli(&["show", doc_s, "--at", "ffffffffffffffff"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no node matches"));
+
+    let invalid = run_cli(&["show", doc_s, "--at", "not-hex"]);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid node ID prefix"));
+}
+
+#[test]
+fn diff_files_and_diff_nodes_cover_all_change_types() {
+    let tmp = TempDir::new("diff");
+    let base = tmp.file("base.velm");
+    let alice = tmp.file("alice.velm");
+    let bob = tmp.file("bob.velm");
+    let merged = tmp.file("merged.velm");
+
+    let base_s = base.to_str().unwrap();
+    let alice_s = alice.to_str().unwrap();
+    let bob_s = bob.to_str().unwrap();
+    let merged_s = merged.to_str().unwrap();
+
+    assert_ok(&["create", base_s]);
+    assert_ok(&[
+        "set",
+        base_s,
+        "keep",
+        "same",
+        "--actor",
+        "01010101010101010101010101010101",
+    ]);
+    let h_base = assert_ok(&[
+        "set",
+        base_s,
+        "status",
+        "draft",
+        "--actor",
+        "01010101010101010101010101010101",
+    ]);
+    assert_ok(&[
+        "set",
+        base_s,
+        "temp",
+        "old",
+        "--actor",
+        "01010101010101010101010101010101",
+    ]);
+
+    // Identical files -> (no differences).
+    assert_eq!(
+        assert_ok(&["diff", base_s, base_s]).trim(),
+        "(no differences)"
+    );
+
+    fs::copy(&base, &alice).unwrap();
+    fs::copy(&base, &bob).unwrap();
+
+    assert_ok(&[
+        "set",
+        alice_s,
+        "status",
+        "review",
+        "--actor",
+        "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+    ]);
+    assert_ok(&[
+        "del",
+        alice_s,
+        "temp",
+        "--actor",
+        "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+    ]);
+    let ha = assert_ok(&[
+        "set",
+        alice_s,
+        "added",
+        "42",
+        "--type",
+        "i64",
+        "--actor",
+        "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+    ]);
+
+    let file_diff = assert_ok(&["diff", base_s, alice_s]);
+    let expected_diff = "\
++ added = 42
+~ status: \"draft\" -> \"review\"
+- temp = \"old\"
+";
+    assert_eq!(file_diff, expected_diff);
+
+    // Node-to-node diff across linear edits.
+    assert_ok(&["merge", alice_s, bob_s, "-o", merged_s]);
+    let node_diff = assert_ok(&[
+        "diff",
+        merged_s,
+        "--from",
+        &h_base.trim()[..10],
+        "--to",
+        &ha.trim()[..10],
+    ]);
+    assert_eq!(
+        node_diff,
+        "+ added = 42\n~ status: \"draft\" -> \"review\"\n"
+    );
+
+    // Diverged branch diff inside merged file.
+    let hb = assert_ok(&[
+        "set",
+        bob_s,
+        "status",
+        "shipped",
+        "--actor",
+        "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+    ]);
+    assert_ok(&["merge", alice_s, bob_s, "-o", merged_s]);
+    let branch_diff = assert_ok(&[
+        "diff",
+        merged_s,
+        "--from",
+        &ha.trim()[..10],
+        "--to",
+        &hb.trim()[..10],
+    ]);
+    assert_eq!(
+        branch_diff,
+        "- added = 42\n~ status: \"review\" -> \"shipped\"\n+ temp = \"old\"\n"
+    );
+
+    // Missing --to flag fails cleanly.
+    let missing_to = run_cli(&["diff", merged_s, "--from", &ha.trim()[..10]]);
+    assert!(!missing_to.status.success());
+    assert!(String::from_utf8_lossy(&missing_to.stderr).contains("usage: velm diff"));
 }

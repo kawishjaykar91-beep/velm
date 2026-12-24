@@ -1,10 +1,11 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use velm_core::{ActorId, FORMAT_VERSION, Op, Value, VelmDoc, sha256};
+use velm_core::{ActorId, DiffEntry, FORMAT_VERSION, NodeHash, Op, Value, VelmDoc, sha256};
 
 const VERSION_BANNER: &str = "velm 0.1.0-dev";
 
@@ -14,12 +15,15 @@ fn usage() -> String {
 {VERSION_BANNER} (format v{FORMAT_VERSION})
 
 Usage:
-  velm-cli create <path>
-  velm-cli set <path> <key> [<value>] [--type string|i64|bool|null|hex] [--actor <32-hex-chars>]
-  velm-cli del <path> <key> [--actor <32-hex-chars>]
-  velm-cli show <path>
-  velm-cli inspect <path>
-  velm-cli merge <file_a> <file_b> -o <output>
+  velm create <path>
+  velm set <path> <key> [<value>] [--type string|i64|bool|null|hex] [--actor <32-hex-chars>]
+  velm del <path> <key> [--actor <32-hex-chars>]
+  velm show <path> [--at <node-prefix>]
+  velm history <path> [--limit <n>] [--reverse]
+  velm diff <file_a> <file_b>
+  velm diff <path> --from <prefix_a> --to <prefix_b>
+  velm inspect <path>
+  velm merge <file_a> <file_b> -o <output>
 
 Options:
   -h, --help      Print this help message
@@ -64,6 +68,8 @@ fn run(args: &[String]) -> Result<(), String> {
         "set" => cmd_set(&args[1..]),
         "del" => cmd_del(&args[1..]),
         "show" => cmd_show(&args[1..]),
+        "history" => cmd_history(&args[1..]),
+        "diff" => cmd_diff(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
         "merge" => cmd_merge(&args[1..]),
         other => Err(format!(
@@ -74,7 +80,7 @@ fn run(args: &[String]) -> Result<(), String> {
 
 fn cmd_create(args: &[String]) -> Result<(), String> {
     if args.len() != 1 {
-        return Err("usage: velm-cli create <path>".to_owned());
+        return Err("usage: velm create <path>".to_owned());
     }
     let path = &args[0];
     let bytes = VelmDoc::new()
@@ -129,7 +135,7 @@ fn cmd_set(args: &[String]) -> Result<(), String> {
 
     if positionals.len() < 2 || positionals.len() > 3 {
         return Err(
-            "usage: velm-cli set <path> <key> [<value>] [--type string|i64|bool|null|hex] [--actor <32-hex-chars>]"
+            "usage: velm set <path> <key> [<value>] [--type string|i64|bool|null|hex] [--actor <32-hex-chars>]"
                 .to_owned(),
         );
     }
@@ -172,7 +178,7 @@ fn cmd_del(args: &[String]) -> Result<(), String> {
     }
 
     if positionals.len() != 2 {
-        return Err("usage: velm-cli del <path> <key> [--actor <32-hex-chars>]".to_owned());
+        return Err("usage: velm del <path> <key> [--actor <32-hex-chars>]".to_owned());
     }
 
     let path = positionals[0];
@@ -189,11 +195,42 @@ fn cmd_del(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_show(args: &[String]) -> Result<(), String> {
-    if args.len() != 1 {
-        return Err("usage: velm-cli show <path>".to_owned());
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut at_prefix: Option<&str> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--at" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --at".to_owned())?;
+                at_prefix = Some(v.as_str());
+            }
+            s if s.starts_with("--") => {
+                return Err(format!("unknown option `{s}` for `show`"));
+            }
+            s => positionals.push(s),
+        }
+        i += 1;
     }
-    let doc = load_doc(&args[0])?;
-    let state = doc.materialize();
+
+    if positionals.len() != 1 {
+        return Err("usage: velm show <path> [--at <node-prefix>]".to_owned());
+    }
+
+    let doc = load_doc(positionals[0])?;
+    let state = match at_prefix {
+        Some(prefix) => {
+            let target = doc
+                .resolve_prefix(prefix)
+                .map_err(|e| format!("failed to resolve `--at {prefix}`: {e}"))?;
+            doc.materialize_at(target)
+                .map_err(|e| format!("failed to materialize state at `{target}`: {e}"))?
+        }
+        None => doc.materialize(),
+    };
 
     if state.is_empty() {
         println!("(empty)");
@@ -206,9 +243,201 @@ fn cmd_show(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_history(args: &[String]) -> Result<(), String> {
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut limit: Option<usize> = None;
+    let mut reverse = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--limit" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --limit".to_owned())?;
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --limit value `{raw}` (expected integer >= 1)"))?;
+                if parsed == 0 {
+                    return Err("invalid --limit value `0` (must be >= 1)".to_owned());
+                }
+                limit = Some(parsed);
+            }
+            "--reverse" => {
+                reverse = true;
+            }
+            s if s.starts_with("--") => {
+                return Err(format!("unknown option `{s}` for `history`"));
+            }
+            s => positionals.push(s),
+        }
+        i += 1;
+    }
+
+    if positionals.len() != 1 {
+        return Err("usage: velm history <path> [--limit <n>] [--reverse]".to_owned());
+    }
+
+    let doc = load_doc(positionals[0])?;
+    if doc.is_empty() {
+        println!("(no history)");
+        return Ok(());
+    }
+
+    let roots: BTreeSet<NodeHash> = doc.roots().into_iter().collect();
+    let heads: BTreeSet<NodeHash> = doc.heads().into_iter().collect();
+
+    let mut entries = doc.topo_nodes();
+    if !reverse {
+        entries.reverse();
+    }
+    if let Some(n) = limit {
+        entries.truncate(n);
+    }
+
+    for (node_id, node) in entries {
+        let id_hex = node_id.to_string();
+        let actor_hex = node.actor_id.to_string();
+        let mut tags = Vec::new();
+        if roots.contains(&node_id) {
+            tags.push("[ROOT]");
+        }
+        if heads.contains(&node_id) {
+            tags.push("[HEAD]");
+        }
+
+        if tags.is_empty() {
+            println!(
+                "{} lamport={} actor={}",
+                &id_hex[..12],
+                node.lamport,
+                &actor_hex[..12]
+            );
+        } else {
+            println!(
+                "{} lamport={} actor={} {}",
+                &id_hex[..12],
+                node.lamport,
+                &actor_hex[..12],
+                tags.join(" ")
+            );
+        }
+
+        if node.parents.is_empty() {
+            println!("  parents: none");
+        } else {
+            let parent_labels: Vec<String> = node
+                .parents
+                .iter()
+                .map(|p| p.to_string()[..12].to_owned())
+                .collect();
+            println!("  parents: {}", parent_labels.join(", "));
+        }
+
+        if node.ops.is_empty() {
+            println!("  (no ops)");
+        } else {
+            for op in &node.ops {
+                match op {
+                    Op::SetRegister { key, value } => {
+                        println!("  SET {key} = {}", format_value(value));
+                    }
+                    Op::DeleteRegister { key } => {
+                        println!("  DEL {key}");
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn cmd_diff(args: &[String]) -> Result<(), String> {
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut from_prefix: Option<&str> = None;
+    let mut to_prefix: Option<&str> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--from" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --from".to_owned())?;
+                from_prefix = Some(v.as_str());
+            }
+            "--to" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --to".to_owned())?;
+                to_prefix = Some(v.as_str());
+            }
+            s if s.starts_with("--") => {
+                return Err(format!("unknown option `{s}` for `diff`"));
+            }
+            s => positionals.push(s),
+        }
+        i += 1;
+    }
+
+    let diff = match (from_prefix, to_prefix, positionals.as_slice()) {
+        (None, None, [file_a, file_b]) => {
+            let doc_a = load_doc(file_a)?;
+            let doc_b = load_doc(file_b)?;
+            doc_a.diff_with(&doc_b)
+        }
+        (Some(from_p), Some(to_p), [path]) => {
+            let doc = load_doc(path)?;
+            let from_id = doc
+                .resolve_prefix(from_p)
+                .map_err(|e| format!("failed to resolve `--from {from_p}`: {e}"))?;
+            let to_id = doc
+                .resolve_prefix(to_p)
+                .map_err(|e| format!("failed to resolve `--to {to_p}`: {e}"))?;
+            doc.diff_nodes(from_id, to_id)
+                .map_err(|e| format!("diff failed: {e}"))?
+        }
+        _ => {
+            return Err(
+                "usage: velm diff <file_a> <file_b>\n       velm diff <path> --from <prefix_a> --to <prefix_b>"
+                    .to_owned(),
+            );
+        }
+    };
+
+    if diff.is_empty() {
+        println!("(no differences)");
+        return Ok(());
+    }
+
+    for (key, entry) in diff {
+        match entry {
+            DiffEntry::Added(value) => {
+                println!("+ {key} = {}", format_value(&value));
+            }
+            DiffEntry::Removed(value) => {
+                println!("- {key} = {}", format_value(&value));
+            }
+            DiffEntry::Changed { before, after } => {
+                println!(
+                    "~ {key}: {} -> {}",
+                    format_value(&before),
+                    format_value(&after)
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn cmd_inspect(args: &[String]) -> Result<(), String> {
     if args.len() != 1 {
-        return Err("usage: velm-cli inspect <path>".to_owned());
+        return Err("usage: velm inspect <path>".to_owned());
     }
     let path = &args[0];
     let raw = fs::read(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
@@ -278,10 +507,10 @@ fn cmd_merge(args: &[String]) -> Result<(), String> {
     }
 
     let Some(output_path) = output else {
-        return Err("usage: velm-cli merge <file_a> <file_b> -o <output>".to_owned());
+        return Err("usage: velm merge <file_a> <file_b> -o <output>".to_owned());
     };
     if positionals.len() != 2 {
-        return Err("usage: velm-cli merge <file_a> <file_b> -o <output>".to_owned());
+        return Err("usage: velm merge <file_a> <file_b> -o <output>".to_owned());
     }
 
     let doc_a = load_doc(positionals[0])?;
