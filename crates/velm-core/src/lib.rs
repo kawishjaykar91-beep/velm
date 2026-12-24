@@ -1,9 +1,15 @@
+pub mod codec;
+pub mod crc32;
 pub mod error;
 pub mod node;
 pub mod op;
 pub mod types;
 pub mod value;
 
+pub use codec::{
+    ChunkType, FileHeader, RawChunk, decode_chunk, decode_header, decode_node_body,
+    decode_velm_file, encode_chunk, encode_header, encode_node_body, encode_velm_file,
+};
 pub use error::VelmError;
 pub use node::ChangeNode;
 pub use op::Op;

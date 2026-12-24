@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fmt;
 
-/// Errors returned by `velm-core` structural and logical validation.
+/// Errors returned by `velm-core` structural validation and binary codec operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VelmError {
     ClockOverflow,
@@ -12,6 +12,21 @@ pub enum VelmError {
     UnsortedOrDuplicateParents,
     TooManyOps,
     ValueTooLarge,
+    InvalidMagic,
+    UnsupportedVersion(u8),
+    UnsupportedFlags(u8),
+    NonZeroReservedHeader,
+    HeaderCrcMismatch { expected: u32, actual: u32 },
+    ChunkCrcMismatch { expected: u32, actual: u32 },
+    UnexpectedEof,
+    ChunkTooLarge { len: u32, max: u32 },
+    UnknownChunkType(u8),
+    UnsupportedChunkType(u8),
+    UnknownOpcode(u8),
+    UnknownValueTag(u8),
+    InvalidBoolByte(u8),
+    InvalidUtf8,
+    TrailingBytes,
 }
 
 impl fmt::Display for VelmError {
@@ -33,6 +48,31 @@ impl fmt::Display for VelmError {
             Self::ValueTooLarge => {
                 f.write_str("value byte length exceeds maximum length of u32::MAX bytes")
             }
+            Self::InvalidMagic => f.write_str("invalid VELM file magic bytes"),
+            Self::UnsupportedVersion(v) => write!(f, "unsupported format version: {v:#04x}"),
+            Self::UnsupportedFlags(flags) => write!(f, "unsupported header flags: {flags:#04x}"),
+            Self::NonZeroReservedHeader => f.write_str("reserved header bytes must be zero"),
+            Self::HeaderCrcMismatch { expected, actual } => write!(
+                f,
+                "header CRC-32 mismatch: expected {expected:#010x}, got {actual:#010x}"
+            ),
+            Self::ChunkCrcMismatch { expected, actual } => write!(
+                f,
+                "chunk CRC-32 mismatch: expected {expected:#010x}, got {actual:#010x}"
+            ),
+            Self::UnexpectedEof => f.write_str("unexpected end of input"),
+            Self::ChunkTooLarge { len, max } => {
+                write!(f, "chunk payload length {len} exceeds maximum {max} bytes")
+            }
+            Self::UnknownChunkType(t) => write!(f, "unknown chunk type: {t:#04x}"),
+            Self::UnsupportedChunkType(t) => {
+                write!(f, "unsupported chunk type in v0.1-alpha: {t:#04x}")
+            }
+            Self::UnknownOpcode(op) => write!(f, "unknown operation opcode: {op:#04x}"),
+            Self::UnknownValueTag(tag) => write!(f, "unknown value tag: {tag:#04x}"),
+            Self::InvalidBoolByte(b) => write!(f, "invalid boolean byte: {b:#04x}"),
+            Self::InvalidUtf8 => f.write_str("invalid UTF-8 sequence"),
+            Self::TrailingBytes => f.write_str("unexpected trailing bytes in change node payload"),
         }
     }
 }
