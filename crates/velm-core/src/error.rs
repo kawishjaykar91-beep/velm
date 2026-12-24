@@ -1,6 +1,8 @@
 use std::error::Error;
 use std::fmt;
 
+use crate::NodeHash;
+
 /// Errors returned by `velm-core` structural validation and binary codec operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VelmError {
@@ -27,6 +29,11 @@ pub enum VelmError {
     InvalidBoolByte(u8),
     InvalidUtf8,
     TrailingBytes,
+    MissingParent(NodeHash),
+    LamportOrderViolation {
+        node_lamport: u64,
+        parent_lamport: u64,
+    },
 }
 
 impl fmt::Display for VelmError {
@@ -73,6 +80,14 @@ impl fmt::Display for VelmError {
             Self::InvalidBoolByte(b) => write!(f, "invalid boolean byte: {b:#04x}"),
             Self::InvalidUtf8 => f.write_str("invalid UTF-8 sequence"),
             Self::TrailingBytes => f.write_str("unexpected trailing bytes in change node payload"),
+            Self::MissingParent(parent) => write!(f, "missing parent node: {parent}"),
+            Self::LamportOrderViolation {
+                node_lamport,
+                parent_lamport,
+            } => write!(
+                f,
+                "lamport order violation: node lamport {node_lamport} must be > parent lamport {parent_lamport}"
+            ),
         }
     }
 }
