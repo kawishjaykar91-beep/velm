@@ -3,6 +3,7 @@ pub mod crc32;
 pub mod error;
 pub mod node;
 pub mod op;
+pub mod sha256;
 pub mod types;
 pub mod value;
 
@@ -13,6 +14,7 @@ pub use codec::{
 pub use error::VelmError;
 pub use node::ChangeNode;
 pub use op::Op;
+pub use sha256::sha256;
 pub use types::{ActorId, LamportClock, NodeHash};
 pub use value::Value;
 

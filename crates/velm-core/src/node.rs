@@ -34,12 +34,20 @@ impl ChangeNode {
         }
         Ok(())
     }
+
+    /// Computes the content-addressed `node_id = SHA-256(node_body)`.
+    ///
+    /// Validates and canonically encodes the node before hashing.
+    pub fn node_id(&self) -> Result<NodeHash, VelmError> {
+        let body = crate::codec::encode_node_body(self)?;
+        Ok(NodeHash::new(crate::sha256::sha256(&body)))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Value;
+    use crate::{Value, codec::encode_node_body, sha256::sha256};
 
     fn hash(byte: u8) -> NodeHash {
         NodeHash::new([byte; 32])
@@ -139,5 +147,89 @@ mod tests {
             ops: vec![],
         };
         assert_eq!(node.validate_structure(), Err(VelmError::TooManyParents));
+    }
+
+    #[test]
+    fn node_id_is_deterministic_and_matches_canonical_sha256() {
+        let node = ChangeNode {
+            actor_id: actor(0x11),
+            lamport: 3,
+            parents: vec![hash(0x01), hash(0x02)],
+            ops: vec![Op::SetRegister {
+                key: "title".to_owned(),
+                value: Value::Utf8String("VELM".to_owned()),
+            }],
+        };
+
+        let id1 = node.node_id().unwrap();
+        let id2 = node.node_id().unwrap();
+        let cloned_id = node.clone().node_id().unwrap();
+        let expected = NodeHash::new(sha256(&encode_node_body(&node).unwrap()));
+
+        assert_eq!(id1, id2);
+        assert_eq!(id1, cloned_id);
+        assert_eq!(id1, expected);
+    }
+
+    #[test]
+    fn node_id_changes_when_any_field_changes() {
+        let base = ChangeNode {
+            actor_id: actor(0x11),
+            lamport: 3,
+            parents: vec![hash(0x01), hash(0x02)],
+            ops: vec![Op::SetRegister {
+                key: "title".to_owned(),
+                value: Value::Utf8String("VELM".to_owned()),
+            }],
+        };
+        let base_id = base.node_id().unwrap();
+
+        let mut diff_actor = base.clone();
+        diff_actor.actor_id = actor(0x12);
+        assert_ne!(diff_actor.node_id().unwrap(), base_id);
+
+        let mut diff_lamport = base.clone();
+        diff_lamport.lamport = 4;
+        assert_ne!(diff_lamport.node_id().unwrap(), base_id);
+
+        let mut diff_parents = base.clone();
+        diff_parents.parents = vec![hash(0x01), hash(0x03)];
+        assert_ne!(diff_parents.node_id().unwrap(), base_id);
+
+        let mut diff_key = base.clone();
+        diff_key.ops = vec![Op::SetRegister {
+            key: "name".to_owned(),
+            value: Value::Utf8String("VELM".to_owned()),
+        }];
+        assert_ne!(diff_key.node_id().unwrap(), base_id);
+
+        let mut diff_value = base.clone();
+        diff_value.ops = vec![Op::SetRegister {
+            key: "title".to_owned(),
+            value: Value::Utf8String("velm".to_owned()),
+        }];
+        assert_ne!(diff_value.node_id().unwrap(), base_id);
+    }
+
+    #[test]
+    fn node_id_rejects_invalid_nodes() {
+        let zero_lamport = ChangeNode {
+            actor_id: actor(1),
+            lamport: 0,
+            parents: vec![],
+            ops: vec![],
+        };
+        assert_eq!(zero_lamport.node_id(), Err(VelmError::InvalidLamport));
+
+        let unsorted = ChangeNode {
+            actor_id: actor(1),
+            lamport: 2,
+            parents: vec![hash(0x02), hash(0x01)],
+            ops: vec![],
+        };
+        assert_eq!(
+            unsorted.node_id(),
+            Err(VelmError::UnsortedOrDuplicateParents)
+        );
     }
 }
