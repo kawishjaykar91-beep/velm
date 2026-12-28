@@ -931,3 +931,136 @@ fn checkpoint_forked_merged_corrupt_and_merge_strips_checkpoint() {
     assert!(reverify.contains("latest checkpoint heads: none"));
     assert_eq!(assert_ok(&["show", remerged_s]), show_before);
 }
+
+#[test]
+fn double_dash_separator_and_negative_i64_values() {
+    let tmp = TempDir::new("double_dash");
+    let doc = tmp.file("doc.velm");
+    let doc_s = doc.to_str().unwrap();
+
+    assert_ok(&["create", doc_s]);
+    assert_ok(&["set", doc_s, "note", "--", "--hello"]);
+    assert_ok(&["set", doc_s, "--", "--flag-key", "val"]);
+    assert_ok(&["set", doc_s, "temp", "-42", "--type", "i64"]);
+    assert_ok(&["sadd", doc_s, "flags", "--", "--verbose"]);
+    assert_ok(&["sadd", doc_s, "flags", "--", "--quiet"]);
+    assert_ok(&["srem", doc_s, "flags", "--", "--quiet"]);
+    assert_ok(&["del", doc_s, "--", "--flag-key"]);
+
+    let expected = "\
+note = \"--hello\"
+temp = -42
+set flags = {\"--verbose\"}
+";
+    assert_eq!(assert_ok(&["show", doc_s]), expected);
+}
+
+#[test]
+fn duplicate_flags_and_flag_as_value_are_rejected() {
+    let tmp = TempDir::new("strict_flags");
+    let doc = tmp.file("doc.velm");
+    let out_a = tmp.file("a.velm");
+    let out_b = tmp.file("b.velm");
+    let doc_s = doc.to_str().unwrap();
+    let actor = "01010101010101010101010101010101";
+
+    assert_ok(&["create", doc_s]);
+
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["set", doc_s, "k", "1", "--type", "i64", "--type", "bool"],
+            "duplicate option `--type`",
+        ),
+        (
+            &["set", doc_s, "k", "v", "--actor", actor, "--actor", actor],
+            "duplicate option `--actor`",
+        ),
+        (
+            &["history", doc_s, "--reverse", "--reverse"],
+            "duplicate option `--reverse`",
+        ),
+        (
+            &["history", doc_s, "--limit", "1", "--limit", "2"],
+            "duplicate option `--limit`",
+        ),
+        (
+            &[
+                "merge",
+                doc_s,
+                doc_s,
+                "-o",
+                out_a.to_str().unwrap(),
+                "-o",
+                out_b.to_str().unwrap(),
+            ],
+            "duplicate option `-o`",
+        ),
+        (
+            &[
+                "verify",
+                doc_s,
+                "--max-chunk-bytes",
+                "1024",
+                "--max-chunk-bytes",
+                "2048",
+            ],
+            "duplicate option `--max-chunk-bytes`",
+        ),
+        (
+            &["set", doc_s, "k", "v", "--type", "--actor", actor],
+            "missing or invalid value after `--type`",
+        ),
+    ];
+
+    for (args, expected_err) in cases {
+        let out = run_cli(args);
+        assert!(!out.status.success(), "expected failure for {args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_err),
+            "for {args:?}, expected `{expected_err}` in stderr, got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn cli_verify_and_show_agree_on_lamport_order_violation() {
+    use velm_core::{ActorId, ChangeNode, Op, Value, encode_velm_file};
+
+    let tmp = TempDir::new("lamport_consistency");
+    let bad = tmp.file("bad_lamport.velm");
+    let bad_s = bad.to_str().unwrap();
+
+    let parent = ChangeNode {
+        actor_id: ActorId::new([0x01; 16]),
+        lamport: 5,
+        parents: vec![],
+        ops: vec![Op::SetRegister {
+            key: "p".to_owned(),
+            value: Value::I64(1),
+        }],
+    };
+    let parent_id = parent.node_id().unwrap();
+    let lower_child = ChangeNode {
+        actor_id: ActorId::new([0x02; 16]),
+        lamport: 3,
+        parents: vec![parent_id],
+        ops: vec![],
+    };
+    let bytes = encode_velm_file(&[parent, lower_child]).unwrap();
+    fs::write(&bad, bytes).unwrap();
+
+    for args in [&["verify", bad_s][..], &["show", bad_s][..]] {
+        let out = run_cli(args);
+        assert!(!out.status.success(), "expected failure for {args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("lamport order violation"),
+            "expected lamport order violation for {args:?}, got: {stderr}"
+        );
+        assert!(
+            !stderr.contains("missing parent"),
+            "must not report missing parent for {args:?}, got: {stderr}"
+        );
+    }
+}

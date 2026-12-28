@@ -1,15 +1,16 @@
 use std::collections::BTreeSet;
 use std::env;
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use velm_core::{
-    ActorId, DiffEntry, FORMAT_VERSION, NodeHash, Op, Value, VelmDoc, read_checkpoints, sha256,
-    verify_velm_bytes, verify_velm_bytes_with_limit,
+    ActorId, DEFAULT_MAX_CHUNK_BYTES, DiffEntry, FORMAT_VERSION, NodeHash, Op, Value, VelmDoc,
+    decode_and_verify_with_limit, sha256, verify_velm_bytes, verify_velm_bytes_with_limit,
 };
 
 const VERSION_BANNER: &str = "velm 0.1.0-dev";
@@ -43,12 +44,13 @@ Notes:
   - Default value type for `set`, `sadd`, and `srem` is `string`.
   - For `--type null`, `<value>` / `<element>` may be omitted or set to `null`.
   - `--actor` accepts exactly 32 hex characters (16 bytes); if omitted, an ActorId is derived automatically.
+  - Pass `--` before positional arguments that start with `--`.
 "
     )
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
     if let Err(err) = run(&args) {
         eprintln!("error: {err}");
         return ExitCode::FAILURE;
@@ -56,13 +58,14 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run(args: &[String]) -> Result<(), String> {
-    let Some(first) = args.first() else {
+fn run(args: &[OsString]) -> Result<(), String> {
+    let Some(first_os) = args.first() else {
         print!("{}", usage());
         return Ok(());
     };
+    let first = os_to_str(first_os, "command")?;
 
-    match first.as_str() {
+    match first {
         "-V" | "--version" => {
             if args.len() != 1 {
                 return Err("unexpected extra arguments after --version".to_owned());
@@ -92,11 +95,74 @@ fn run(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn cmd_create(args: &[String]) -> Result<(), String> {
-    if args.len() != 1 {
-        return Err("usage: velm create <path>".to_owned());
+fn os_to_str<'a>(arg: &'a OsString, label: &str) -> Result<&'a str, String> {
+    arg.to_str()
+        .ok_or_else(|| format!("invalid UTF-8 in {label}"))
+}
+
+fn take_option_str<'a>(
+    args: &'a [OsString],
+    idx: &mut usize,
+    flag: &str,
+) -> Result<&'a str, String> {
+    *idx += 1;
+    let raw = args
+        .get(*idx)
+        .ok_or_else(|| format!("missing value after `{flag}`"))?;
+    let s = os_to_str(raw, flag)?;
+    if s.starts_with("--") {
+        return Err(format!("missing or invalid value after `{flag}`: `{s}`"));
     }
-    let path = &args[0];
+    Ok(s)
+}
+
+fn take_option_path(args: &[OsString], idx: &mut usize, flag: &str) -> Result<PathBuf, String> {
+    *idx += 1;
+    let raw = args
+        .get(*idx)
+        .ok_or_else(|| format!("missing path after `{flag}`"))?;
+    Ok(PathBuf::from(raw))
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate option `{flag}`"));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn parse_positionals_only(
+    cmd_name: &str,
+    usage_line: &str,
+    args: &[OsString],
+    expected: usize,
+) -> Result<Vec<PathBuf>, String> {
+    let mut positionals = Vec::new();
+    let mut end_of_opts = false;
+
+    for arg in args {
+        if !end_of_opts && let Some(s) = arg.to_str() {
+            if s == "--" {
+                end_of_opts = true;
+                continue;
+            }
+            if s.starts_with("--") {
+                return Err(format!("unknown option `{s}` for `{cmd_name}`"));
+            }
+        }
+        positionals.push(PathBuf::from(arg));
+    }
+
+    if positionals.len() != expected {
+        return Err(usage_line.to_owned());
+    }
+    Ok(positionals)
+}
+
+fn cmd_create(args: &[OsString]) -> Result<(), String> {
+    let pos = parse_positionals_only("create", "usage: velm create <path>", args, 1)?;
+    let path = &pos[0];
     let bytes = VelmDoc::new()
         .to_bytes()
         .map_err(|e| format!("failed to encode empty document: {e}"))?;
@@ -107,81 +173,89 @@ fn cmd_create(args: &[String]) -> Result<(), String> {
         .open(path)
         .map_err(|e| {
             if e.kind() == ErrorKind::AlreadyExists {
-                format!("file already exists: {path}")
+                format!("file already exists: {}", path.display())
             } else {
-                format!("failed to create `{path}`: {e}")
+                format!("failed to create `{}`: {e}", path.display())
             }
         })?;
     file.write_all(&bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|e| format!("failed to write `{path}`: {e}"))?;
+        .map_err(|e| format!("failed to write `{}`: {e}", path.display()))?;
     Ok(())
 }
 
-fn cmd_set(args: &[String]) -> Result<(), String> {
+fn cmd_set(args: &[OsString]) -> Result<(), String> {
     let (path, key, value, actor) = parse_typed_op_args("set", "value", args)?;
-    let mut doc = load_doc(path)?;
+    let mut doc = load_doc(&path)?;
     let node_id = doc
         .commit_ops(actor, vec![Op::SetRegister { key, value }])
         .map_err(|e| format!("failed to commit set operation: {e}"))?;
-    save_doc(path, &doc)?;
+    save_doc(&path, &doc)?;
     println!("{node_id}");
     Ok(())
 }
 
-fn cmd_sadd(args: &[String]) -> Result<(), String> {
+fn cmd_sadd(args: &[OsString]) -> Result<(), String> {
     let (path, key, element, actor) = parse_typed_op_args("sadd", "element", args)?;
-    let mut doc = load_doc(path)?;
+    let mut doc = load_doc(&path)?;
     let node_id = doc
         .commit_ops(actor, vec![Op::OrSetAdd { key, element }])
         .map_err(|e| format!("failed to commit sadd operation: {e}"))?;
-    save_doc(path, &doc)?;
+    save_doc(&path, &doc)?;
     println!("{node_id}");
     Ok(())
 }
 
-fn cmd_srem(args: &[String]) -> Result<(), String> {
+fn cmd_srem(args: &[OsString]) -> Result<(), String> {
     let (path, key, element, actor) = parse_typed_op_args("srem", "element", args)?;
-    let mut doc = load_doc(path)?;
+    let mut doc = load_doc(&path)?;
     let node_id = doc
         .commit_ops(actor, vec![Op::OrSetRemove { key, element }])
         .map_err(|e| format!("failed to commit srem operation: {e}"))?;
-    save_doc(path, &doc)?;
+    save_doc(&path, &doc)?;
     println!("{node_id}");
     Ok(())
 }
 
-fn parse_typed_op_args<'a>(
+fn parse_typed_op_args(
     cmd_name: &str,
     value_label: &str,
-    args: &'a [String],
-) -> Result<(&'a str, String, Value, ActorId), String> {
-    let mut positionals: Vec<&str> = Vec::new();
-    let mut value_type = "string";
+    args: &[OsString],
+) -> Result<(PathBuf, String, Value, ActorId), String> {
+    let mut positionals: Vec<&OsString> = Vec::new();
+    let mut value_type: Option<&str> = None;
     let mut actor_arg: Option<&str> = None;
+    let mut end_of_opts = false;
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--type" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| "missing value after --type".to_owned())?;
-                value_type = v.as_str();
+        let arg = &args[i];
+        if !end_of_opts && let Some(s) = arg.to_str() {
+            match s {
+                "--" => {
+                    end_of_opts = true;
+                    i += 1;
+                    continue;
+                }
+                "--type" => {
+                    let v = take_option_str(args, &mut i, "--type")?;
+                    set_once(&mut value_type, v, "--type")?;
+                    i += 1;
+                    continue;
+                }
+                "--actor" => {
+                    let v = take_option_str(args, &mut i, "--actor")?;
+                    set_once(&mut actor_arg, v, "--actor")?;
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--") => {
+                    return Err(format!("unknown option `{other}` for `{cmd_name}`"));
+                }
+                _ => {}
             }
-            "--actor" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| "missing value after --actor".to_owned())?;
-                actor_arg = Some(v.as_str());
-            }
-            s if s.starts_with("--") => {
-                return Err(format!("unknown option `{s}` for `{cmd_name}`"));
-            }
-            s => positionals.push(s),
         }
+        positionals.push(arg);
         i += 1;
     }
 
@@ -191,33 +265,45 @@ fn parse_typed_op_args<'a>(
         ));
     }
 
-    let path = positionals[0];
-    let key = positionals[1].to_owned();
-    let raw_value = positionals.get(2).copied();
-    let value = parse_value(value_type, raw_value)?;
-    let actor = resolve_actor(actor_arg, path)?;
+    let path = PathBuf::from(positionals[0]);
+    let key = os_to_str(positionals[1], "key")?.to_owned();
+    let raw_value = match positionals.get(2) {
+        Some(v) => Some(os_to_str(v, value_label)?),
+        None => None,
+    };
+    let value = parse_value(value_type.unwrap_or("string"), raw_value)?;
+    let actor = resolve_actor(actor_arg, &path)?;
     Ok((path, key, value, actor))
 }
 
-fn cmd_del(args: &[String]) -> Result<(), String> {
-    let mut positionals: Vec<&str> = Vec::new();
+fn cmd_del(args: &[OsString]) -> Result<(), String> {
+    let mut positionals: Vec<&OsString> = Vec::new();
     let mut actor_arg: Option<&str> = None;
+    let mut end_of_opts = false;
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--actor" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| "missing value after --actor".to_owned())?;
-                actor_arg = Some(v.as_str());
+        let arg = &args[i];
+        if !end_of_opts && let Some(s) = arg.to_str() {
+            match s {
+                "--" => {
+                    end_of_opts = true;
+                    i += 1;
+                    continue;
+                }
+                "--actor" => {
+                    let v = take_option_str(args, &mut i, "--actor")?;
+                    set_once(&mut actor_arg, v, "--actor")?;
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--") => {
+                    return Err(format!("unknown option `{other}` for `del`"));
+                }
+                _ => {}
             }
-            s if s.starts_with("--") => {
-                return Err(format!("unknown option `{s}` for `del`"));
-            }
-            s => positionals.push(s),
         }
+        positionals.push(arg);
         i += 1;
     }
 
@@ -225,38 +311,47 @@ fn cmd_del(args: &[String]) -> Result<(), String> {
         return Err("usage: velm del <path> <key> [--actor <32-hex-chars>]".to_owned());
     }
 
-    let path = positionals[0];
-    let key = positionals[1].to_owned();
-    let actor = resolve_actor(actor_arg, path)?;
+    let path = PathBuf::from(positionals[0]);
+    let key = os_to_str(positionals[1], "key")?.to_owned();
+    let actor = resolve_actor(actor_arg, &path)?;
 
-    let mut doc = load_doc(path)?;
+    let mut doc = load_doc(&path)?;
     let node_id = doc
         .commit_ops(actor, vec![Op::DeleteRegister { key }])
         .map_err(|e| format!("failed to commit delete operation: {e}"))?;
-    save_doc(path, &doc)?;
+    save_doc(&path, &doc)?;
     println!("{node_id}");
     Ok(())
 }
 
-fn cmd_show(args: &[String]) -> Result<(), String> {
-    let mut positionals: Vec<&str> = Vec::new();
+fn cmd_show(args: &[OsString]) -> Result<(), String> {
+    let mut positionals: Vec<PathBuf> = Vec::new();
     let mut at_prefix: Option<&str> = None;
+    let mut end_of_opts = false;
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--at" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| "missing value after --at".to_owned())?;
-                at_prefix = Some(v.as_str());
+        let arg = &args[i];
+        if !end_of_opts && let Some(s) = arg.to_str() {
+            match s {
+                "--" => {
+                    end_of_opts = true;
+                    i += 1;
+                    continue;
+                }
+                "--at" => {
+                    let v = take_option_str(args, &mut i, "--at")?;
+                    set_once(&mut at_prefix, v, "--at")?;
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--") => {
+                    return Err(format!("unknown option `{other}` for `show`"));
+                }
+                _ => {}
             }
-            s if s.starts_with("--") => {
-                return Err(format!("unknown option `{s}` for `show`"));
-            }
-            s => positionals.push(s),
         }
+        positionals.push(PathBuf::from(arg));
         i += 1;
     }
 
@@ -264,7 +359,7 @@ fn cmd_show(args: &[String]) -> Result<(), String> {
         return Err("usage: velm show <path> [--at <node-prefix>]".to_owned());
     }
 
-    let doc = load_doc(positionals[0])?;
+    let doc = load_doc(&positionals[0])?;
     let (state, sets) = match at_prefix {
         Some(prefix) => {
             let target = doc
@@ -297,35 +392,49 @@ fn cmd_show(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_history(args: &[String]) -> Result<(), String> {
-    let mut positionals: Vec<&str> = Vec::new();
+fn cmd_history(args: &[OsString]) -> Result<(), String> {
+    let mut positionals: Vec<PathBuf> = Vec::new();
     let mut limit: Option<usize> = None;
     let mut reverse = false;
+    let mut end_of_opts = false;
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--limit" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| "missing value after --limit".to_owned())?;
-                let parsed = raw.parse::<usize>().map_err(|_| {
-                    format!("invalid --limit value `{raw}` (expected integer >= 1)")
-                })?;
-                if parsed == 0 {
-                    return Err("invalid --limit value `0` (must be >= 1)".to_owned());
+        let arg = &args[i];
+        if !end_of_opts && let Some(s) = arg.to_str() {
+            match s {
+                "--" => {
+                    end_of_opts = true;
+                    i += 1;
+                    continue;
                 }
-                limit = Some(parsed);
+                "--limit" => {
+                    let raw = take_option_str(args, &mut i, "--limit")?;
+                    let parsed = raw.parse::<usize>().map_err(|_| {
+                        format!("invalid --limit value `{raw}` (expected integer >= 1)")
+                    })?;
+                    if parsed == 0 {
+                        return Err("invalid --limit value `0` (must be >= 1)".to_owned());
+                    }
+                    set_once(&mut limit, parsed, "--limit")?;
+                    i += 1;
+                    continue;
+                }
+                "--reverse" => {
+                    if reverse {
+                        return Err("duplicate option `--reverse`".to_owned());
+                    }
+                    reverse = true;
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--") => {
+                    return Err(format!("unknown option `{other}` for `history`"));
+                }
+                _ => {}
             }
-            "--reverse" => {
-                reverse = true;
-            }
-            s if s.starts_with("--") => {
-                return Err(format!("unknown option `{s}` for `history`"));
-            }
-            s => positionals.push(s),
         }
+        positionals.push(PathBuf::from(arg));
         i += 1;
     }
 
@@ -333,7 +442,7 @@ fn cmd_history(args: &[String]) -> Result<(), String> {
         return Err("usage: velm history <path> [--limit <n>] [--reverse]".to_owned());
     }
 
-    let doc = load_doc(positionals[0])?;
+    let doc = load_doc(&positionals[0])?;
     if doc.is_empty() {
         println!("(no history)");
         return Ok(());
@@ -414,33 +523,41 @@ fn cmd_history(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_diff(args: &[String]) -> Result<(), String> {
-    let mut positionals: Vec<&str> = Vec::new();
+fn cmd_diff(args: &[OsString]) -> Result<(), String> {
+    let mut positionals: Vec<PathBuf> = Vec::new();
     let mut from_prefix: Option<&str> = None;
     let mut to_prefix: Option<&str> = None;
+    let mut end_of_opts = false;
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--from" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| "missing value after --from".to_owned())?;
-                from_prefix = Some(v.as_str());
+        let arg = &args[i];
+        if !end_of_opts && let Some(s) = arg.to_str() {
+            match s {
+                "--" => {
+                    end_of_opts = true;
+                    i += 1;
+                    continue;
+                }
+                "--from" => {
+                    let v = take_option_str(args, &mut i, "--from")?;
+                    set_once(&mut from_prefix, v, "--from")?;
+                    i += 1;
+                    continue;
+                }
+                "--to" => {
+                    let v = take_option_str(args, &mut i, "--to")?;
+                    set_once(&mut to_prefix, v, "--to")?;
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--") => {
+                    return Err(format!("unknown option `{other}` for `diff`"));
+                }
+                _ => {}
             }
-            "--to" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| "missing value after --to".to_owned())?;
-                to_prefix = Some(v.as_str());
-            }
-            s if s.starts_with("--") => {
-                return Err(format!("unknown option `{s}` for `diff`"));
-            }
-            s => positionals.push(s),
         }
+        positionals.push(PathBuf::from(arg));
         i += 1;
     }
 
@@ -509,21 +626,18 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_inspect(args: &[String]) -> Result<(), String> {
-    if args.len() != 1 {
-        return Err("usage: velm inspect <path>".to_owned());
-    }
-    let path = &args[0];
-    let raw = fs::read(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
-    let doc =
-        VelmDoc::from_bytes(&raw).map_err(|e| format!("invalid `.velm` file `{path}`: {e}"))?;
-    let checkpoints =
-        read_checkpoints(&raw).map_err(|e| format!("invalid `.velm` file `{path}`: {e}"))?;
+fn cmd_inspect(args: &[OsString]) -> Result<(), String> {
+    let pos = parse_positionals_only("inspect", "usage: velm inspect <path>", args, 1)?;
+    let path = &pos[0];
+    let raw = fs::read(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+    let (doc, _report, checkpoints) =
+        decode_and_verify_with_limit(&raw, DEFAULT_MAX_CHUNK_BYTES)
+            .map_err(|e| format!("invalid `.velm` file `{}`: {e}", path.display()))?;
     let roots = doc.roots();
     let heads = doc.heads();
     let topo = doc.topo_nodes();
 
-    println!("file: {path}");
+    println!("file: {}", path.display());
     println!("size: {} bytes", raw.len());
     println!("format: v{FORMAT_VERSION}");
     println!(
@@ -571,21 +685,20 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_checkpoint(args: &[String]) -> Result<(), String> {
-    if args.len() != 1 {
-        return Err("usage: velm checkpoint <path>".to_owned());
-    }
-    let path = &args[0];
+fn cmd_checkpoint(args: &[OsString]) -> Result<(), String> {
+    let pos = parse_positionals_only("checkpoint", "usage: velm checkpoint <path>", args, 1)?;
+    let path = &pos[0];
     let doc = load_doc(path)?;
     let bytes = doc
         .to_bytes_with_checkpoint()
-        .map_err(|e| format!("failed to encode checkpoint for `{path}`: {e}"))?;
-    write_file_atomic(Path::new(path), &bytes)?;
+        .map_err(|e| format!("failed to encode checkpoint for `{}`: {e}", path.display()))?;
+    write_file_atomic(path, &bytes)?;
 
     let active_keys = doc.materialize().len();
     let active_sets = doc.materialize_sets().len();
     println!(
-        "checkpointed {path}: {} bytes, {} nodes, {} heads, {} keys, {} sets",
+        "checkpointed {}: {} bytes, {} nodes, {} heads, {} keys, {} sets",
+        path.display(),
         bytes.len(),
         doc.len(),
         doc.heads().len(),
@@ -595,31 +708,40 @@ fn cmd_checkpoint(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_verify(args: &[String]) -> Result<(), String> {
-    let mut positionals: Vec<&str> = Vec::new();
+fn cmd_verify(args: &[OsString]) -> Result<(), String> {
+    let mut positionals: Vec<PathBuf> = Vec::new();
     let mut max_chunk_bytes: Option<u32> = None;
+    let mut end_of_opts = false;
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--max-chunk-bytes" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| "missing value after --max-chunk-bytes".to_owned())?;
-                let parsed = raw.parse::<u32>().map_err(|_| {
-                    format!("invalid --max-chunk-bytes value `{raw}` (expected integer >= 1)")
-                })?;
-                if parsed == 0 {
-                    return Err("invalid --max-chunk-bytes value `0` (must be >= 1)".to_owned());
+        let arg = &args[i];
+        if !end_of_opts && let Some(s) = arg.to_str() {
+            match s {
+                "--" => {
+                    end_of_opts = true;
+                    i += 1;
+                    continue;
                 }
-                max_chunk_bytes = Some(parsed);
+                "--max-chunk-bytes" => {
+                    let raw = take_option_str(args, &mut i, "--max-chunk-bytes")?;
+                    let parsed = raw.parse::<u32>().map_err(|_| {
+                        format!("invalid --max-chunk-bytes value `{raw}` (expected integer >= 1)")
+                    })?;
+                    if parsed == 0 {
+                        return Err("invalid --max-chunk-bytes value `0` (must be >= 1)".to_owned());
+                    }
+                    set_once(&mut max_chunk_bytes, parsed, "--max-chunk-bytes")?;
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--") => {
+                    return Err(format!("unknown option `{other}` for `verify`"));
+                }
+                _ => {}
             }
-            s if s.starts_with("--") => {
-                return Err(format!("unknown option `{s}` for `verify`"));
-            }
-            s => positionals.push(s),
         }
+        positionals.push(PathBuf::from(arg));
         i += 1;
     }
 
@@ -627,16 +749,16 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
         return Err("usage: velm verify <path> [--max-chunk-bytes <n>]".to_owned());
     }
 
-    let path = positionals[0];
-    let bytes = fs::read(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
+    let path = &positionals[0];
+    let bytes = fs::read(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
     let report = match max_chunk_bytes {
         Some(limit) => verify_velm_bytes_with_limit(&bytes, limit),
         None => verify_velm_bytes(&bytes),
     }
-    .map_err(|e| format!("verification failed for `{path}`: {e}"))?;
+    .map_err(|e| format!("verification failed for `{}`: {e}", path.display()))?;
 
     println!("status: OK");
-    println!("file: {path}");
+    println!("file: {}", path.display());
     println!("size: {} bytes", report.byte_len);
     println!(
         "format: v{} (flags: {:#04x})",
@@ -675,25 +797,34 @@ fn format_short_heads(heads: &[NodeHash]) -> String {
         .join(", ")
 }
 
-fn cmd_merge(args: &[String]) -> Result<(), String> {
-    let mut positionals: Vec<&str> = Vec::new();
-    let mut output: Option<&str> = None;
+fn cmd_merge(args: &[OsString]) -> Result<(), String> {
+    let mut positionals: Vec<PathBuf> = Vec::new();
+    let mut output: Option<PathBuf> = None;
+    let mut end_of_opts = false;
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "-o" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| "missing path after -o".to_owned())?;
-                output = Some(v.as_str());
+        let arg = &args[i];
+        if !end_of_opts && let Some(s) = arg.to_str() {
+            match s {
+                "--" => {
+                    end_of_opts = true;
+                    i += 1;
+                    continue;
+                }
+                "-o" => {
+                    let out_path = take_option_path(args, &mut i, "-o")?;
+                    set_once(&mut output, out_path, "-o")?;
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with("--") => {
+                    return Err(format!("unknown option `{other}` for `merge`"));
+                }
+                _ => {}
             }
-            s if s.starts_with("--") => {
-                return Err(format!("unknown option `{s}` for `merge`"));
-            }
-            s => positionals.push(s),
         }
+        positionals.push(PathBuf::from(arg));
         i += 1;
     }
 
@@ -704,17 +835,18 @@ fn cmd_merge(args: &[String]) -> Result<(), String> {
         return Err("usage: velm merge <file_a> <file_b> -o <output>".to_owned());
     }
 
-    let doc_a = load_doc(positionals[0])?;
-    let doc_b = load_doc(positionals[1])?;
+    let doc_a = load_doc(&positionals[0])?;
+    let doc_b = load_doc(&positionals[1])?;
     let merged = doc_a
         .merge(&doc_b)
         .map_err(|e| format!("merge failed: {e}"))?;
-    save_doc(output_path, &merged)?;
+    save_doc(&output_path, &merged)?;
 
     let active_keys = merged.materialize().len();
     let active_sets = merged.materialize_sets().len();
     println!(
-        "merged into {output_path}: {} nodes, {} heads, {} keys, {} sets",
+        "merged into {}: {} nodes, {} heads, {} keys, {} sets",
+        output_path.display(),
         merged.len(),
         merged.heads().len(),
         active_keys,
@@ -723,16 +855,17 @@ fn cmd_merge(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn load_doc(path: &str) -> Result<VelmDoc, String> {
-    let bytes = fs::read(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
-    VelmDoc::from_bytes(&bytes).map_err(|e| format!("invalid `.velm` file `{path}`: {e}"))
+fn load_doc(path: &Path) -> Result<VelmDoc, String> {
+    let bytes = fs::read(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+    VelmDoc::from_bytes(&bytes)
+        .map_err(|e| format!("invalid `.velm` file `{}`: {e}", path.display()))
 }
 
-fn save_doc(path: &str, doc: &VelmDoc) -> Result<(), String> {
+fn save_doc(path: &Path, doc: &VelmDoc) -> Result<(), String> {
     let bytes = doc
         .to_bytes()
         .map_err(|e| format!("failed to encode document: {e}"))?;
-    write_file_atomic(Path::new(path), &bytes)
+    write_file_atomic(path, &bytes)
 }
 
 fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
@@ -876,7 +1009,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn resolve_actor(actor_arg: Option<&str>, path: &str) -> Result<ActorId, String> {
+fn resolve_actor(actor_arg: Option<&str>, path: &Path) -> Result<ActorId, String> {
     match actor_arg {
         Some(hex) => parse_actor_id(hex),
         None => Ok(default_actor_id(path)),
@@ -898,18 +1031,19 @@ fn parse_actor_id(hex: &str) -> Result<ActorId, String> {
     Ok(ActorId::new(arr))
 }
 
-fn default_actor_id(path: &str) -> ActorId {
+fn default_actor_id(path: &Path) -> ActorId {
     let pid = std::process::id().to_le_bytes();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos()
         .to_le_bytes();
+    let path_bytes = path.as_os_str().as_encoded_bytes();
 
-    let mut seed = Vec::with_capacity(pid.len() + nanos.len() + path.len());
+    let mut seed = Vec::with_capacity(pid.len() + nanos.len() + path_bytes.len());
     seed.extend_from_slice(&pid);
     seed.extend_from_slice(&nanos);
-    seed.extend_from_slice(path.as_bytes());
+    seed.extend_from_slice(path_bytes);
 
     let digest = sha256(&seed);
     let mut bytes = [0u8; 16];
