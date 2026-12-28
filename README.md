@@ -1,8 +1,8 @@
 # VELM — The Living Data Layer
 
-An open, encrypted, self-merging binary file standard (`.velm`).
+An open, self-merging binary file standard (`.velm`) with planned file-level cryptography.
 
-> **Status:** Phase 1 Complete / Phase 2 In Progress (`v0.1.0-dev`). Core kernel and CLI are functional for local `.velm` files; format and APIs are not yet stable for production data. Encryption and Ed25519 signatures are planned for Phase 3 and are not implemented yet.
+> **Status:** **Phase 1 Complete / Phase 2 Complete** (`v0.1.0-dev`, format `v1`). Both workspace crates (`velm-core` and `velm-cli`) are pure Rust with zero external dependencies. Format and APIs are not yet stable for production data. Phase 3 features (`TEXT_INSERT`/`TEXT_DELETE` `0x05`/`0x06`, history-pruning compaction, `Ed25519` signing, and `XChaCha20-Poly1305` encryption) are **not implemented yet**.
 
 ## Why VELM?
 
@@ -15,21 +15,21 @@ VELM aims to be a compact, self-contained binary file format whose edit history,
 
 ## Core Properties
 
-- **Self-merging (CRDTs):** Conflict-free replicated data types guarantee concurrent offline edits converge without lost work or manual conflict markers.
-- **Merkle DAG history:** Content-addressed, causally ordered change history inspired by Git, enabling branching, inspection, and delta-based syncing.
-- **App-independent structured data:** Universal primitives (registers, maps, lists, rich text, counters) readable and editable across apps and AI tools.
-- **Planned file-level cryptography:** Ed25519 signatures and AEAD encryption (XChaCha20-Poly1305) stored inside the file container itself.
+- **Self-merging (CRDTs):** LWW-Registers (with tombstones) and Causal Add-Wins OR-Sets guarantee concurrent offline edits converge deterministically without lost work.
+- **Merkle DAG history:** Content-addressed (`SHA-256`), causally ordered change history with Lamport timestamps, supporting branching, time-travel, history inspection, and diffing.
+- **Integrity & snapshots:** IEEE CRC-32 header/chunk framing, deep DAG verification (`velm verify`), crash-safe atomic writes, and verifiable `CHECKPOINT` snapshots (`chunk_type = 0x02`).
+- **Planned file-level cryptography:** `Ed25519` signatures and `XChaCha20-Poly1305` AEAD encryption inside the file container (Phase 3, not yet implemented).
 
 ## Repository Layout
 
-- `docs/` — Architecture notes and design documentation.
-- `spec/` — Format specifications (drafts and versioned RFCs).
-- `crates/velm-core/` — Pure Rust core library (no CLI or OS-specific I/O assumptions).
-- `crates/velm-cli/` — Command-line interface for inspecting and manipulating `.velm` files.
+- `docs/` — Architecture notes and design documentation (`docs/blueprint.md`).
+- `spec/` — Format specifications (`spec/v0.1-format.md`).
+- `crates/velm-core/` — Pure Rust core library (no CLI or OS-specific I/O assumptions, zero external dependencies).
+- `crates/velm-cli/` — Command-line tool (`velm`) for creating, editing, inspecting, verifying, and merging `.velm` files.
 
 ## Quickstart
 
-Requires Rust 1.85+ (`edition = "2024"`). Both workspace crates currently have zero external dependencies.
+Requires Rust 1.85+ (`edition = "2024"`). Both workspace crates have zero external dependencies.
 
 ### Create, Edit, and Inspect a `.velm` File
 
@@ -44,34 +44,80 @@ cargo run --bin velm -- show demo.velm
 cargo run --bin velm -- inspect demo.velm
 ```
 
-### Offline Fork & Deterministic Merge
+### Causal OR-Sets & Offline Add-Wins Merge
+
+Register keys and OR-Set keys live in independent namespaces. On concurrent offline edits, add wins over remove.
 
 ```sh
 # Start from a shared base file
 cargo run --bin velm -- create base.velm
-cargo run --bin velm -- set base.velm status "draft" --actor 01010101010101010101010101010101
+cargo run --bin velm -- sadd base.velm tags rust --actor 01010101010101010101010101010101
+cargo run --bin velm -- sadd base.velm tags crdt --actor 01010101010101010101010101010101
 
 # Copy into two offline replicas (use `copy` on Windows cmd or `cp` in PowerShell/bash)
 cp base.velm alice.velm
 cp base.velm bob.velm
 
 # Edit both copies independently offline
-cargo run --bin velm -- set alice.velm status "alice" --actor 0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a
-cargo run --bin velm -- set alice.velm alice_note "hi" --actor 0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a
-
-cargo run --bin velm -- set bob.velm status "bob" --actor 0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b
-cargo run --bin velm -- set bob.velm bob_note "hey" --actor 0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b
+cargo run --bin velm -- srem alice.velm tags crdt --actor 0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a
+cargo run --bin velm -- sadd bob.velm tags crdt --actor 0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b
+cargo run --bin velm -- sadd bob.velm tags binary --actor 0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b
 
 # Merge in either order -> byte-for-byte identical output
 cargo run --bin velm -- merge alice.velm bob.velm -o merged.velm
 cargo run --bin velm -- show merged.velm
+# set tags = {"binary", "crdt", "rust"}
 ```
+
+### Time-Travel, History & Diffing
+
+Replace `<prefix_a>` / `<prefix_b>` with short hex node prefixes printed by `set`, `del`, `sadd`, `srem`, or `history`.
+
+```sh
+cargo run --bin velm -- history merged.velm --limit 5
+cargo run --bin velm -- history merged.velm --reverse
+cargo run --bin velm -- show merged.velm --at <prefix_a>
+cargo run --bin velm -- diff alice.velm bob.velm
+cargo run --bin velm -- diff merged.velm --from <prefix_a> --to <prefix_b>
+```
+
+### Integrity Verification & Checkpoints
+
+`velm checkpoint` appends a canonical, DAG-verified `CHECKPOINT` snapshot (`chunk_type = 0x02`). `set`/`del`/`sadd`/`srem`/`merge` continue writing `CHANGE_NODE`-only files so stale snapshots are never carried forward.
+
+```sh
+cargo run --bin velm -- checkpoint merged.velm
+cargo run --bin velm -- inspect merged.velm
+cargo run --bin velm -- verify merged.velm
+cargo run --bin velm -- verify merged.velm --max-chunk-bytes 1048576
+```
+
+## Command Reference
+
+Run `cargo run --bin velm -- --help` for full usage notes.
+
+| Command | Usage | Summary |
+| --- | --- | --- |
+| `create` | `velm create <path>` | Create a new empty `.velm` file (refuses to overwrite). |
+| `set` | `velm set <path> <key> [<value>] [--type string\|i64\|bool\|null\|hex] [--actor <32-hex-chars>]` | Set an LWW-Register key (`string` default; `<value>` optional for `null`). |
+| `del` | `velm del <path> <key> [--actor <32-hex-chars>]` | Write a tombstone deleting an LWW-Register key. |
+| `sadd` | `velm sadd <path> <key> [<element>] [--type string\|i64\|bool\|null\|hex] [--actor <32-hex-chars>]` | Add an element to a Causal OR-Set. |
+| `srem` | `velm srem <path> <key> [<element>] [--type string\|i64\|bool\|null\|hex] [--actor <32-hex-chars>]` | Remove causally observed element(s) from a Causal OR-Set. |
+| `show` | `velm show <path> [--at <node-prefix>]` | Display materialized registers and OR-Sets at HEAD or a historical node. |
+| `history` | `velm history <path> [--limit <n>] [--reverse]` | Print topological DAG history (newest-first by default). |
+| `diff` | `velm diff <file_a> <file_b>` / `velm diff <path> --from <prefix_a> --to <prefix_b>` | Diff materialized register and OR-Set states between files or nodes. |
+| `inspect` | `velm inspect <path>` | Show file size, format version, roots, heads, checkpoint summary, and node list. |
+| `merge` | `velm merge <file_a> <file_b> -o <output>` | Merge two `.velm` DAGs deterministically into a `CHANGE_NODE`-only file. |
+| `verify` | `velm verify <path> [--max-chunk-bytes <n>]` | Deep-verify header/chunk CRCs, node hashes, DAG invariants, and checkpoints. |
+| `checkpoint` | `velm checkpoint <path>` | Rewrite file atomically with a canonical `CHECKPOINT` snapshot chunk. |
+
+Global flags: `-h` / `--help`, `-V` / `--version`.
 
 ## Roadmap
 
-1. **Phase 1 — Minimal Kernel (Complete):** `v0.1-alpha` binary format spec (`spec/v0.1-format.md`), zero-dependency pure-Rust `velm-core` (Lamport clocks, IEEE CRC-32, FIPS 180-4 SHA-256, TLV codec, Merkle DAG, LWW-Register merge with tombstones, randomized property tests), and a working `velm` CLI.
-2. **Phase 2 — Git-Style CLI & Compaction (In Progress):** CLI polish, additional commands (`log`, `diff`, `checkout`), snapshots/compaction (`CHECKPOINT` chunks), and benchmarks.
-3. **Phase 3 — Cryptography & Two-App Proof (Planned):** Ed25519 signing, XChaCha20-Poly1305 encryption, WebAssembly/Python bindings, and two distinct apps sharing the same `.velm` file.
+1. **Phase 1 — Minimal Kernel (Complete):** `v0.1-alpha` binary spec, pure-Rust IEEE CRC-32 and FIPS 180-4 SHA-256, TLV codec, Merkle DAG, LWW-Register merge with tombstones, and initial CLI.
+2. **Phase 2 — Git-Style CLI, OR-Sets & Checkpoints (Complete):** `velm` binary naming and `.gitattributes`, time-travel (`show --at`), `history`, `diff`, deep `verify` audit and crash-safe atomic writes, Causal Add-Wins OR-Sets (`0x03`/`0x04`), and verifiable `CHECKPOINT` snapshots (`0x02`).
+3. **Phase 3 — Conformance, Text CRDT & Cryptography (Planned):** Golden cross-language conformance vectors and independent decoders, fuzzing and `wasm32` build verification, sequence/text CRDT (`TEXT_INSERT`/`TEXT_DELETE`, `0x05`/`0x06`), history-pruning compaction, `Ed25519` signatures, and `XChaCha20-Poly1305` encryption.
 4. **Phase 4 — Direct Sync & Ecosystem (Planned):** Optional peer-to-peer sync (QUIC), published open specification, multi-language SDKs, and `v1.0` stability guarantees.
 
 ## License
