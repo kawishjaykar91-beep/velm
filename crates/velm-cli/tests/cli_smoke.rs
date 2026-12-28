@@ -66,6 +66,8 @@ fn version_and_help_flags() {
 
     let help = assert_ok(&["--help"]);
     assert!(help.contains("velm create <path>"));
+    assert!(help.contains("velm sadd <path> <key> [<element>] [--type string|i64|bool|null|hex] [--actor <32-hex-chars>]"));
+    assert!(help.contains("velm srem <path> <key> [<element>] [--type string|i64|bool|null|hex] [--actor <32-hex-chars>]"));
     assert!(help.contains("velm show <path> [--at <node-prefix>]"));
     assert!(help.contains("velm history <path> [--limit <n>] [--reverse]"));
     assert!(help.contains("velm diff <file_a> <file_b>"));
@@ -649,4 +651,135 @@ fn verify_max_chunk_bytes_and_atomic_write_hygiene() {
     let zero = run_cli(&["verify", merged_s, "--max-chunk-bytes", "0"]);
     assert!(!zero.status.success());
     assert!(String::from_utf8_lossy(&zero.stderr).contains("must be >= 1"));
+}
+
+#[test]
+fn sadd_srem_all_types_empty_omission_and_namespace_independence() {
+    let tmp = TempDir::new("orset_crud");
+    let doc = tmp.file("doc.velm");
+    let doc_s = doc.to_str().unwrap();
+    let actor = "0102030405060708090a0b0c0d0e0f10";
+
+    assert_ok(&["create", doc_s]);
+    // Register and OR-Set share the key "tags" without colliding.
+    assert_ok(&["set", doc_s, "tags", "reg-value", "--actor", actor]);
+    assert_ok(&["sadd", doc_s, "tags", "--type", "null", "--actor", actor]);
+    assert_ok(&["sadd", doc_s, "tags", "true", "--type", "bool", "--actor", actor]);
+    assert_ok(&["sadd", doc_s, "tags", "-7", "--type", "i64", "--actor", actor]);
+    assert_ok(&["sadd", doc_s, "tags", "CAFE", "--type", "hex", "--actor", actor]);
+    assert_ok(&["sadd", doc_s, "tags", "rust", "--actor", actor]);
+    assert_ok(&["sadd", doc_s, "solo", "null", "--type", "null", "--actor", actor]);
+    assert_ok(&["srem", doc_s, "solo", "--type", "null", "--actor", actor]);
+
+    // Elements are ordered canonically by (tag, payload), and empty "solo" is omitted.
+    let expected = "\
+tags = \"reg-value\"
+set tags = {null, true, -7, 0xcafe, \"rust\"}
+";
+    assert_eq!(assert_ok(&["show", doc_s]), expected);
+
+    let report = assert_ok(&["verify", doc_s]);
+    assert!(report.contains("status: OK"));
+}
+
+#[test]
+fn offline_fork_or_set_add_wins_merge_is_byte_identical() {
+    let tmp = TempDir::new("orset_merge");
+    let base = tmp.file("base.velm");
+    let alice = tmp.file("alice.velm");
+    let bob = tmp.file("bob.velm");
+    let merged_ab = tmp.file("merged_ab.velm");
+    let merged_ba = tmp.file("merged_ba.velm");
+
+    let base_s = base.to_str().unwrap();
+    let alice_s = alice.to_str().unwrap();
+    let bob_s = bob.to_str().unwrap();
+    let merged_ab_s = merged_ab.to_str().unwrap();
+    let merged_ba_s = merged_ba.to_str().unwrap();
+
+    let base_actor = "01010101010101010101010101010101";
+    let alice_actor = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
+    let bob_actor = "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b";
+
+    assert_ok(&["create", base_s]);
+    assert_ok(&["sadd", base_s, "tags", "rust", "--actor", base_actor]);
+    assert_ok(&["sadd", base_s, "tags", "crdt", "--actor", base_actor]);
+
+    fs::copy(&base, &alice).unwrap();
+    fs::copy(&base, &bob).unwrap();
+
+    // Alice removes observed "crdt" offline.
+    assert_ok(&["srem", alice_s, "tags", "crdt", "--actor", alice_actor]);
+
+    // Bob concurrently adds "crdt" and "binary" offline.
+    assert_ok(&["sadd", bob_s, "tags", "crdt", "--actor", bob_actor]);
+    assert_ok(&["sadd", bob_s, "tags", "binary", "--actor", bob_actor]);
+
+    let summary_ab = assert_ok(&["merge", alice_s, bob_s, "-o", merged_ab_s]);
+    assert!(summary_ab.contains("5 nodes, 2 heads, 0 keys, 1 sets"));
+
+    assert_ok(&["merge", bob_s, alice_s, "-o", merged_ba_s]);
+
+    let bytes_ab = fs::read(&merged_ab).unwrap();
+    let bytes_ba = fs::read(&merged_ba).unwrap();
+    assert_eq!(bytes_ab, bytes_ba, "merged OR-Set files must be byte-identical");
+
+    let verify = assert_ok(&["verify", merged_ab_s]);
+    assert!(verify.contains("status: OK"));
+
+    let expected_show = "set tags = {\"binary\", \"crdt\", \"rust\"}\n";
+    assert_eq!(assert_ok(&["show", merged_ab_s]), expected_show);
+    assert_eq!(assert_ok(&["show", merged_ba_s]), expected_show);
+}
+
+#[test]
+fn history_show_at_and_diff_with_or_sets() {
+    let tmp = TempDir::new("orset_hist_diff");
+    let doc_a = tmp.file("a.velm");
+    let doc_b = tmp.file("b.velm");
+    let a_s = doc_a.to_str().unwrap();
+    let b_s = doc_b.to_str().unwrap();
+    let actor = "01010101010101010101010101010101";
+
+    assert_ok(&["create", a_s]);
+    let h1 = assert_ok(&["sadd", a_s, "tags", "alpha", "--actor", actor]);
+    let h2 = assert_ok(&["sadd", a_s, "tags", "beta", "--actor", actor]);
+    fs::copy(&doc_a, &doc_b).unwrap();
+
+    let h3 = assert_ok(&["srem", a_s, "tags", "alpha", "--actor", actor]);
+    assert_ok(&["sadd", a_s, "tags", "gamma", "--actor", actor]);
+
+    let hist = assert_ok(&["history", a_s]);
+    assert!(hist.contains("SADD tags += \"alpha\""));
+    assert!(hist.contains("SADD tags += \"beta\""));
+    assert!(hist.contains("SREM tags -= \"alpha\""));
+    assert!(hist.contains("SADD tags += \"gamma\""));
+
+    assert_eq!(
+        assert_ok(&["show", a_s, "--at", &h2.trim()[..10]]),
+        "set tags = {\"alpha\", \"beta\"}\n"
+    );
+    assert_eq!(
+        assert_ok(&["show", a_s, "--at", &h3.trim()[..10]]),
+        "set tags = {\"beta\"}\n"
+    );
+
+    let file_diff = assert_ok(&["diff", b_s, a_s]);
+    assert_eq!(
+        file_diff,
+        "+ set tags += \"gamma\"\n- set tags -= \"alpha\"\n"
+    );
+
+    let node_diff = assert_ok(&[
+        "diff",
+        a_s,
+        "--from",
+        &h1.trim()[..10],
+        "--to",
+        &h3.trim()[..10],
+    ]);
+    assert_eq!(
+        node_diff,
+        "+ set tags += \"beta\"\n- set tags -= \"alpha\"\n"
+    );
 }

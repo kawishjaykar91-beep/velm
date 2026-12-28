@@ -24,6 +24,8 @@ Usage:
   velm create <path>
   velm set <path> <key> [<value>] [--type string|i64|bool|null|hex] [--actor <32-hex-chars>]
   velm del <path> <key> [--actor <32-hex-chars>]
+  velm sadd <path> <key> [<element>] [--type string|i64|bool|null|hex] [--actor <32-hex-chars>]
+  velm srem <path> <key> [<element>] [--type string|i64|bool|null|hex] [--actor <32-hex-chars>]
   velm show <path> [--at <node-prefix>]
   velm history <path> [--limit <n>] [--reverse]
   velm diff <file_a> <file_b>
@@ -37,8 +39,8 @@ Options:
   -V, --version   Print version information
 
 Notes:
-  - Default value type for `set` is `string`.
-  - For `--type null`, `<value>` may be omitted or set to `null`.
+  - Default value type for `set`, `sadd`, and `srem` is `string`.
+  - For `--type null`, `<value>` / `<element>` may be omitted or set to `null`.
   - `--actor` accepts exactly 32 hex characters (16 bytes); if omitted, an ActorId is derived automatically.
 "
     )
@@ -74,6 +76,8 @@ fn run(args: &[String]) -> Result<(), String> {
         "create" => cmd_create(&args[1..]),
         "set" => cmd_set(&args[1..]),
         "del" => cmd_del(&args[1..]),
+        "sadd" => cmd_sadd(&args[1..]),
+        "srem" => cmd_srem(&args[1..]),
         "show" => cmd_show(&args[1..]),
         "history" => cmd_history(&args[1..]),
         "diff" => cmd_diff(&args[1..]),
@@ -113,6 +117,43 @@ fn cmd_create(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_set(args: &[String]) -> Result<(), String> {
+    let (path, key, value, actor) = parse_typed_op_args("set", "value", args)?;
+    let mut doc = load_doc(path)?;
+    let node_id = doc
+        .commit_ops(actor, vec![Op::SetRegister { key, value }])
+        .map_err(|e| format!("failed to commit set operation: {e}"))?;
+    save_doc(path, &doc)?;
+    println!("{node_id}");
+    Ok(())
+}
+
+fn cmd_sadd(args: &[String]) -> Result<(), String> {
+    let (path, key, element, actor) = parse_typed_op_args("sadd", "element", args)?;
+    let mut doc = load_doc(path)?;
+    let node_id = doc
+        .commit_ops(actor, vec![Op::OrSetAdd { key, element }])
+        .map_err(|e| format!("failed to commit sadd operation: {e}"))?;
+    save_doc(path, &doc)?;
+    println!("{node_id}");
+    Ok(())
+}
+
+fn cmd_srem(args: &[String]) -> Result<(), String> {
+    let (path, key, element, actor) = parse_typed_op_args("srem", "element", args)?;
+    let mut doc = load_doc(path)?;
+    let node_id = doc
+        .commit_ops(actor, vec![Op::OrSetRemove { key, element }])
+        .map_err(|e| format!("failed to commit srem operation: {e}"))?;
+    save_doc(path, &doc)?;
+    println!("{node_id}");
+    Ok(())
+}
+
+fn parse_typed_op_args<'a>(
+    cmd_name: &str,
+    value_label: &str,
+    args: &'a [String],
+) -> Result<(&'a str, String, Value, ActorId), String> {
     let mut positionals: Vec<&str> = Vec::new();
     let mut value_type = "string";
     let mut actor_arg: Option<&str> = None;
@@ -135,7 +176,7 @@ fn cmd_set(args: &[String]) -> Result<(), String> {
                 actor_arg = Some(v.as_str());
             }
             s if s.starts_with("--") => {
-                return Err(format!("unknown option `{s}` for `set`"));
+                return Err(format!("unknown option `{s}` for `{cmd_name}`"));
             }
             s => positionals.push(s),
         }
@@ -143,10 +184,9 @@ fn cmd_set(args: &[String]) -> Result<(), String> {
     }
 
     if positionals.len() < 2 || positionals.len() > 3 {
-        return Err(
-            "usage: velm set <path> <key> [<value>] [--type string|i64|bool|null|hex] [--actor <32-hex-chars>]"
-                .to_owned(),
-        );
+        return Err(format!(
+            "usage: velm {cmd_name} <path> <key> [<{value_label}>] [--type string|i64|bool|null|hex] [--actor <32-hex-chars>]"
+        ));
     }
 
     let path = positionals[0];
@@ -154,14 +194,7 @@ fn cmd_set(args: &[String]) -> Result<(), String> {
     let raw_value = positionals.get(2).copied();
     let value = parse_value(value_type, raw_value)?;
     let actor = resolve_actor(actor_arg, path)?;
-
-    let mut doc = load_doc(path)?;
-    let node_id = doc
-        .commit_ops(actor, vec![Op::SetRegister { key, value }])
-        .map_err(|e| format!("failed to commit set operation: {e}"))?;
-    save_doc(path, &doc)?;
-    println!("{node_id}");
-    Ok(())
+    Ok((path, key, value, actor))
 }
 
 fn cmd_del(args: &[String]) -> Result<(), String> {
@@ -230,24 +263,34 @@ fn cmd_show(args: &[String]) -> Result<(), String> {
     }
 
     let doc = load_doc(positionals[0])?;
-    let state = match at_prefix {
+    let (state, sets) = match at_prefix {
         Some(prefix) => {
             let target = doc
                 .resolve_prefix(prefix)
                 .map_err(|e| format!("failed to resolve `--at {prefix}`: {e}"))?;
-            doc.materialize_at(target)
-                .map_err(|e| format!("failed to materialize state at `{target}`: {e}"))?
+            let state = doc
+                .materialize_at(target)
+                .map_err(|e| format!("failed to materialize state at `{target}`: {e}"))?;
+            let sets = doc
+                .materialize_sets_at(target)
+                .map_err(|e| format!("failed to materialize sets at `{target}`: {e}"))?;
+            (state, sets)
         }
-        None => doc.materialize(),
+        None => (doc.materialize(), doc.materialize_sets()),
     };
 
-    if state.is_empty() {
+    if state.is_empty() && sets.is_empty() {
         println!("(empty)");
         return Ok(());
     }
 
     for (key, value) in state {
         println!("{key} = {}", format_value(&value));
+    }
+
+    for (key, elements) in sets {
+        let formatted: Vec<String> = elements.iter().map(format_value).collect();
+        println!("set {key} = {{{}}}", formatted.join(", "));
     }
     Ok(())
 }
@@ -399,11 +442,11 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let diff = match (from_prefix, to_prefix, positionals.as_slice()) {
+    let (diff, set_diff) = match (from_prefix, to_prefix, positionals.as_slice()) {
         (None, None, [file_a, file_b]) => {
             let doc_a = load_doc(file_a)?;
             let doc_b = load_doc(file_b)?;
-            doc_a.diff_with(&doc_b)
+            (doc_a.diff_with(&doc_b), doc_a.diff_sets_with(&doc_b))
         }
         (Some(from_p), Some(to_p), [path]) => {
             let doc = load_doc(path)?;
@@ -413,8 +456,13 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
             let to_id = doc
                 .resolve_prefix(to_p)
                 .map_err(|e| format!("failed to resolve `--to {to_p}`: {e}"))?;
-            doc.diff_nodes(from_id, to_id)
-                .map_err(|e| format!("diff failed: {e}"))?
+            let reg_diff = doc
+                .diff_nodes(from_id, to_id)
+                .map_err(|e| format!("diff failed: {e}"))?;
+            let sets_diff = doc
+                .diff_sets_nodes(from_id, to_id)
+                .map_err(|e| format!("diff failed: {e}"))?;
+            (reg_diff, sets_diff)
         }
         _ => {
             return Err(
@@ -424,7 +472,7 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
         }
     };
 
-    if diff.is_empty() {
+    if diff.is_empty() && set_diff.is_empty() {
         println!("(no differences)");
         return Ok(());
     }
@@ -444,6 +492,15 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
                     format_value(&after)
                 );
             }
+        }
+    }
+
+    for (key, entry) in set_diff {
+        for elem in entry.added {
+            println!("+ set {key} += {}", format_value(&elem));
+        }
+        for elem in entry.removed {
+            println!("- set {key} -= {}", format_value(&elem));
         }
     }
 
@@ -599,11 +656,13 @@ fn cmd_merge(args: &[String]) -> Result<(), String> {
     save_doc(output_path, &merged)?;
 
     let active_keys = merged.materialize().len();
+    let active_sets = merged.materialize_sets().len();
     println!(
-        "merged into {output_path}: {} nodes, {} heads, {} keys",
+        "merged into {output_path}: {} nodes, {} heads, {} keys, {} sets",
         merged.len(),
         merged.heads().len(),
-        active_keys
+        active_keys,
+        active_sets
     );
     Ok(())
 }
