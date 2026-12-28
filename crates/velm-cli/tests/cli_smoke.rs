@@ -40,10 +40,7 @@ impl Drop for TempDir {
 }
 
 fn run_cli(args: &[&str]) -> Output {
-    Command::new(BIN)
-        .args(args)
-        .output()
-        .expect("execute velm")
+    Command::new(BIN).args(args).output().expect("execute velm")
 }
 
 fn assert_ok(args: &[&str]) -> String {
@@ -61,7 +58,10 @@ fn assert_ok(args: &[&str]) -> String {
 
 #[test]
 fn version_and_help_flags() {
-    assert_eq!(assert_ok(&["--version"]).trim(), "velm 0.1.0-dev (format v1)");
+    assert_eq!(
+        assert_ok(&["--version"]).trim(),
+        "velm 0.1.0-dev (format v1)"
+    );
     assert_eq!(assert_ok(&["-V"]).trim(), "velm 0.1.0-dev (format v1)");
 
     let help = assert_ok(&["--help"]);
@@ -156,7 +156,14 @@ fn offline_fork_and_merge_is_byte_identical() {
     // Alice edits offline (lamport 4, 5, 6).
     assert_ok(&["set", alice_s, "status", "alice", "--actor", alice_actor]);
     assert_ok(&["del", alice_s, "temp", "--actor", alice_actor]);
-    assert_ok(&["set", alice_s, "alice_note", "from alice", "--actor", alice_actor]);
+    assert_ok(&[
+        "set",
+        alice_s,
+        "alice_note",
+        "from alice",
+        "--actor",
+        alice_actor,
+    ]);
 
     // Bob edits offline (lamport 4, 5). At lamport 4, Bob's actor_id > Alice's actor_id.
     assert_ok(&["set", bob_s, "status", "bob", "--actor", bob_actor]);
@@ -169,7 +176,10 @@ fn offline_fork_and_merge_is_byte_identical() {
 
     let bytes_ab = fs::read(&merged_ab).unwrap();
     let bytes_ba = fs::read(&merged_ba).unwrap();
-    assert_eq!(bytes_ab, bytes_ba, "merged files must be byte-for-byte identical");
+    assert_eq!(
+        bytes_ab, bytes_ba,
+        "merged files must be byte-for-byte identical"
+    );
 
     let expected_show = "\
 alice_note = \"from alice\"
@@ -288,9 +298,18 @@ fn history_empty_linear_fork_merge_reverse_and_limit() {
     let hist = assert_ok(&["history", base_s]);
     let header_lines: Vec<&str> = hist.lines().filter(|l| l.contains("lamport=")).collect();
     assert_eq!(header_lines.len(), 3, "expected 3 entries:\n{hist}");
-    assert!(header_lines[0].starts_with(id3), "expected h3 first:\n{hist}");
-    assert!(header_lines[1].starts_with(id2), "expected h2 second:\n{hist}");
-    assert!(header_lines[2].starts_with(id1), "expected h1 third:\n{hist}");
+    assert!(
+        header_lines[0].starts_with(id3),
+        "expected h3 first:\n{hist}"
+    );
+    assert!(
+        header_lines[1].starts_with(id2),
+        "expected h2 second:\n{hist}"
+    );
+    assert!(
+        header_lines[2].starts_with(id1),
+        "expected h1 third:\n{hist}"
+    );
     assert!(hist.contains("[HEAD]"));
     assert!(hist.contains("[ROOT]"));
     assert!(hist.contains("parents: none"));
@@ -303,7 +322,10 @@ fn history_empty_linear_fork_merge_reverse_and_limit() {
     let rev_headers: Vec<&str> = rev.lines().filter(|l| l.contains("lamport=")).collect();
     assert_eq!(rev_headers.len(), 3);
     assert!(rev_headers[0].starts_with(id1), "expected h1 first:\n{rev}");
-    assert!(rev_headers[1].starts_with(id2), "expected h2 second:\n{rev}");
+    assert!(
+        rev_headers[1].starts_with(id2),
+        "expected h2 second:\n{rev}"
+    );
     assert!(rev_headers[2].starts_with(id3), "expected h3 third:\n{rev}");
 
     // --limit 2: newest two commit entries only (id1 may still appear in id2's `parents:` line).
@@ -665,11 +687,19 @@ fn sadd_srem_all_types_empty_omission_and_namespace_independence() {
     // Register and OR-Set share the key "tags" without colliding.
     assert_ok(&["set", doc_s, "tags", "reg-value", "--actor", actor]);
     assert_ok(&["sadd", doc_s, "tags", "--type", "null", "--actor", actor]);
-    assert_ok(&["sadd", doc_s, "tags", "true", "--type", "bool", "--actor", actor]);
-    assert_ok(&["sadd", doc_s, "tags", "-7", "--type", "i64", "--actor", actor]);
-    assert_ok(&["sadd", doc_s, "tags", "CAFE", "--type", "hex", "--actor", actor]);
+    assert_ok(&[
+        "sadd", doc_s, "tags", "true", "--type", "bool", "--actor", actor,
+    ]);
+    assert_ok(&[
+        "sadd", doc_s, "tags", "-7", "--type", "i64", "--actor", actor,
+    ]);
+    assert_ok(&[
+        "sadd", doc_s, "tags", "CAFE", "--type", "hex", "--actor", actor,
+    ]);
     assert_ok(&["sadd", doc_s, "tags", "rust", "--actor", actor]);
-    assert_ok(&["sadd", doc_s, "solo", "null", "--type", "null", "--actor", actor]);
+    assert_ok(&[
+        "sadd", doc_s, "solo", "null", "--type", "null", "--actor", actor,
+    ]);
     assert_ok(&["srem", doc_s, "solo", "--type", "null", "--actor", actor]);
 
     // Elements are ordered canonically by (tag, payload), and empty "solo" is omitted.
@@ -723,7 +753,10 @@ fn offline_fork_or_set_add_wins_merge_is_byte_identical() {
 
     let bytes_ab = fs::read(&merged_ab).unwrap();
     let bytes_ba = fs::read(&merged_ba).unwrap();
-    assert_eq!(bytes_ab, bytes_ba, "merged OR-Set files must be byte-identical");
+    assert_eq!(
+        bytes_ab, bytes_ba,
+        "merged OR-Set files must be byte-identical"
+    );
 
     let verify = assert_ok(&["verify", merged_ab_s]);
     assert!(verify.contains("status: OK"));
@@ -802,7 +835,10 @@ fn checkpoint_on_empty_file_verify_inspect_and_no_stray_tmp() {
 
     let inspect = assert_ok(&["inspect", doc_s]);
     assert!(inspect.contains("checkpoints: 1"));
-    assert!(inspect.contains("latest checkpoint: nodes=0, max_lamport=0, keys=0, sets=0, heads=[(empty)]"));
+    assert!(
+        inspect
+            .contains("latest checkpoint: nodes=0, max_lamport=0, keys=0, sets=0, heads=[(empty)]")
+    );
 
     let stray: Vec<String> = fs::read_dir(&tmp.path)
         .unwrap()

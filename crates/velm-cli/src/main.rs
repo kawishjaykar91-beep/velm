@@ -310,9 +310,9 @@ fn cmd_history(args: &[String]) -> Result<(), String> {
                 let raw = args
                     .get(i)
                     .ok_or_else(|| "missing value after --limit".to_owned())?;
-                let parsed = raw
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid --limit value `{raw}` (expected integer >= 1)"))?;
+                let parsed = raw.parse::<usize>().map_err(|_| {
+                    format!("invalid --limit value `{raw}` (expected integer >= 1)")
+                })?;
                 if parsed == 0 {
                     return Err("invalid --limit value `0` (must be >= 1)".to_owned());
                 }
@@ -858,8 +858,10 @@ fn decode_hex(input: &str) -> Result<Vec<u8>, String> {
     }
     let mut out = Vec::with_capacity(raw.len() / 2);
     for pair in raw.as_chunks::<2>().0 {
-        let hi = hex_nibble(pair[0]).ok_or_else(|| format!("invalid hex character in `{input}`"))?;
-        let lo = hex_nibble(pair[1]).ok_or_else(|| format!("invalid hex character in `{input}`"))?;
+        let hi =
+            hex_nibble(pair[0]).ok_or_else(|| format!("invalid hex character in `{input}`"))?;
+        let lo =
+            hex_nibble(pair[1]).ok_or_else(|| format!("invalid hex character in `{input}`"))?;
         out.push((hi << 4) | lo);
     }
     Ok(out)

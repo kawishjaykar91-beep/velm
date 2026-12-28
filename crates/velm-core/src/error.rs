@@ -18,10 +18,19 @@ pub enum VelmError {
     UnsupportedVersion(u8),
     UnsupportedFlags(u8),
     NonZeroReservedHeader,
-    HeaderCrcMismatch { expected: u32, actual: u32 },
-    ChunkCrcMismatch { expected: u32, actual: u32 },
+    HeaderCrcMismatch {
+        expected: u32,
+        actual: u32,
+    },
+    ChunkCrcMismatch {
+        expected: u32,
+        actual: u32,
+    },
     UnexpectedEof,
-    ChunkTooLarge { len: u32, max: u32 },
+    ChunkTooLarge {
+        len: u32,
+        max: u32,
+    },
     UnknownChunkType(u8),
     UnsupportedChunkType(u8),
     UnknownOpcode(u8),

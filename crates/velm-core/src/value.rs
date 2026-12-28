@@ -111,7 +111,11 @@ mod tests {
         for (i, left) in ordered.iter().enumerate() {
             assert_eq!(left.cmp(left), Ordering::Equal);
             for (j, right) in ordered.iter().enumerate() {
-                assert_eq!(left.cmp(right), i.cmp(&j), "failed for {left:?} vs {right:?}");
+                assert_eq!(
+                    left.cmp(right),
+                    i.cmp(&j),
+                    "failed for {left:?} vs {right:?}"
+                );
                 assert_eq!(left.partial_cmp(right), Some(i.cmp(&j)));
             }
         }

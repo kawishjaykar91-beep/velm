@@ -652,7 +652,9 @@ mod tests {
             .unwrap();
 
         let mut deleted = base.clone();
-        deleted.commit_ops(actor(0x01), vec![del_op("item")]).unwrap();
+        deleted
+            .commit_ops(actor(0x01), vec![del_op("item")])
+            .unwrap();
         assert!(!deleted.materialize().contains_key("item"));
 
         // Merging older write back with newer delete must keep key deleted.
@@ -694,7 +696,10 @@ mod tests {
             parents: vec![missing],
             ops: vec![],
         };
-        assert_eq!(doc.insert_node(orphan), Err(VelmError::MissingParent(missing)));
+        assert_eq!(
+            doc.insert_node(orphan),
+            Err(VelmError::MissingParent(missing))
+        );
 
         let root = ChangeNode {
             actor_id: actor(0x01),
@@ -745,8 +750,11 @@ mod tests {
         for trial in 0..64u64 {
             let mut base = VelmDoc::new();
             let genesis_actor = actors[rng.next_usize(actors.len())];
-            base.commit_ops(genesis_actor, vec![set_op("alpha", Value::I64(trial as i64))])
-                .unwrap();
+            base.commit_ops(
+                genesis_actor,
+                vec![set_op("alpha", Value::I64(trial as i64))],
+            )
+            .unwrap();
 
             let mut replicas = [base.clone(), base.clone(), base];
             let steps = 4 + rng.next_usize(10);
@@ -800,7 +808,11 @@ mod tests {
             assert_eq!(ab_c.to_bytes().unwrap(), a_bc.to_bytes().unwrap());
 
             // Idempotency.
-            assert_eq!(&a.merge(a).unwrap(), a, "trial {trial}: merge not idempotent");
+            assert_eq!(
+                &a.merge(a).unwrap(),
+                a,
+                "trial {trial}: merge not idempotent"
+            );
             assert_eq!(
                 &ab_c.merge(&ab_c).unwrap(),
                 &ab_c,
@@ -895,7 +907,10 @@ mod tests {
             .unwrap();
 
         let s1 = base.materialize_at(n1).unwrap();
-        assert_eq!(s1.get("status"), Some(&Value::Utf8String("draft".to_owned())));
+        assert_eq!(
+            s1.get("status"),
+            Some(&Value::Utf8String("draft".to_owned()))
+        );
         assert_eq!(s1.get("temp"), Some(&Value::I64(1)));
         assert!(!s1.contains_key("added"));
 
@@ -967,9 +982,7 @@ mod tests {
         // Build enough nodes that at least two share their first hex character (pigeonhole: 17 > 16).
         let mut ids = Vec::new();
         for i in 0..18i64 {
-            let id = doc
-                .commit_ops(a, vec![set_op("i", Value::I64(i))])
-                .unwrap();
+            let id = doc.commit_ops(a, vec![set_op("i", Value::I64(i))]).unwrap();
             ids.push(id);
         }
 
@@ -978,7 +991,10 @@ mod tests {
         let upper_short = full[..8].to_ascii_uppercase();
 
         assert_eq!(doc.resolve_prefix(&full), Ok(target));
-        assert_eq!(doc.resolve_prefix(&format!("  {upper_short}  ")), Ok(target));
+        assert_eq!(
+            doc.resolve_prefix(&format!("  {upper_short}  ")),
+            Ok(target)
+        );
 
         // Find a guaranteed 1-char shared prefix across two distinct nodes.
         let mut shared_prefix = None;

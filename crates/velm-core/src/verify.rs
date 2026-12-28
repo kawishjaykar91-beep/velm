@@ -302,7 +302,11 @@ mod tests {
 
         // Historical checkpoint at root alongside current checkpoint.
         let cp_root = doc.checkpoint_at(&[root]).unwrap();
-        let nodes: Vec<ChangeNode> = doc.topo_nodes().into_iter().map(|(_, n)| n.clone()).collect();
+        let nodes: Vec<ChangeNode> = doc
+            .topo_nodes()
+            .into_iter()
+            .map(|(_, n)| n.clone())
+            .collect();
         let multi_cp_bytes =
             encode_velm_file_with_checkpoints(&nodes, &[cp_root, cp_current]).unwrap();
         let multi_report = verify_velm_bytes(&multi_cp_bytes).unwrap();
@@ -314,7 +318,11 @@ mod tests {
     #[test]
     fn rejects_valid_crc_checkpoint_semantic_failures() {
         let (doc, root, heads) = build_forked_merged_doc();
-        let nodes: Vec<ChangeNode> = doc.topo_nodes().into_iter().map(|(_, n)| n.clone()).collect();
+        let nodes: Vec<ChangeNode> = doc
+            .topo_nodes()
+            .into_iter()
+            .map(|(_, n)| n.clone())
+            .collect();
         let valid_cp = doc.checkpoint().unwrap();
 
         // Missing head.

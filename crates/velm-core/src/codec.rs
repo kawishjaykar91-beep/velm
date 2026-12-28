@@ -743,12 +743,7 @@ mod tests {
         assert_eq!(
             decode_header(&bad_crc),
             Err(VelmError::HeaderCrcMismatch {
-                expected: u32::from_le_bytes([
-                    bad_crc[12],
-                    bad_crc[13],
-                    bad_crc[14],
-                    bad_crc[15],
-                ]),
+                expected: u32::from_le_bytes([bad_crc[12], bad_crc[13], bad_crc[14], bad_crc[15],]),
                 actual: 0x687D_8FCE,
             })
         );
@@ -840,7 +835,10 @@ mod tests {
         // Unknown opcode.
         let mut bad_op = base_prefix(1, &[], 1);
         bad_op.extend_from_slice(&[0x05, 0x01, 0x00, b'k']);
-        assert_eq!(decode_node_body(&bad_op), Err(VelmError::UnknownOpcode(0x05)));
+        assert_eq!(
+            decode_node_body(&bad_op),
+            Err(VelmError::UnknownOpcode(0x05))
+        );
 
         // Unknown value tag.
         let mut bad_tag = base_prefix(1, &[], 1);
@@ -857,7 +855,9 @@ mod tests {
 
         // Invalid UTF-8 string value.
         let mut bad_utf8_val = base_prefix(1, &[], 1);
-        bad_utf8_val.extend_from_slice(&[0x01, 0x01, 0x00, b'k', 0x04, 0x02, 0x00, 0x00, 0x00, 0xFF, 0xFE]);
+        bad_utf8_val.extend_from_slice(&[
+            0x01, 0x01, 0x00, b'k', 0x04, 0x02, 0x00, 0x00, 0x00, 0xFF, 0xFE,
+        ]);
         assert_eq!(decode_node_body(&bad_utf8_val), Err(VelmError::InvalidUtf8));
 
         // Empty key.
