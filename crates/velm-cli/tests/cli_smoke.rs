@@ -72,6 +72,7 @@ fn version_and_help_flags() {
     assert!(help.contains("velm history <path> [--limit <n>] [--reverse]"));
     assert!(help.contains("velm diff <file_a> <file_b>"));
     assert!(help.contains("velm diff <path> --from <prefix_a> --to <prefix_b>"));
+    assert!(help.contains("velm checkpoint <path>"));
     assert!(help.contains("velm verify <path> [--max-chunk-bytes <n>]"));
     assert!(help.contains("velm merge <file_a> <file_b> -o <output>"));
     assert!(help.contains("--type null"));
@@ -782,4 +783,115 @@ fn history_show_at_and_diff_with_or_sets() {
         node_diff,
         "+ set tags += \"beta\"\n- set tags -= \"alpha\"\n"
     );
+}
+
+#[test]
+fn checkpoint_on_empty_file_verify_inspect_and_no_stray_tmp() {
+    let tmp = TempDir::new("cp_empty");
+    let doc = tmp.file("empty.velm");
+    let doc_s = doc.to_str().unwrap();
+
+    assert_ok(&["create", doc_s]);
+    let summary = assert_ok(&["checkpoint", doc_s]);
+    assert!(summary.contains("0 nodes, 0 heads, 0 keys, 0 sets"));
+
+    let verify = assert_ok(&["verify", doc_s]);
+    assert!(verify.contains("status: OK"));
+    assert!(verify.contains("checkpoints: 1"));
+    assert!(verify.contains("latest checkpoint heads: (empty)"));
+
+    let inspect = assert_ok(&["inspect", doc_s]);
+    assert!(inspect.contains("checkpoints: 1"));
+    assert!(inspect.contains("latest checkpoint: nodes=0, max_lamport=0, keys=0, sets=0, heads=[(empty)]"));
+
+    let stray: Vec<String> = fs::read_dir(&tmp.path)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp"))
+        .collect();
+    assert!(stray.is_empty(), "found stray temp files: {stray:?}");
+}
+
+#[test]
+fn checkpoint_forked_merged_corrupt_and_merge_strips_checkpoint() {
+    let tmp = TempDir::new("cp_full");
+    let base = tmp.file("base.velm");
+    let alice = tmp.file("alice.velm");
+    let bob = tmp.file("bob.velm");
+    let merged = tmp.file("merged.velm");
+    let remerged = tmp.file("remerged.velm");
+    let corrupt = tmp.file("corrupt.velm");
+
+    let base_s = base.to_str().unwrap();
+    let alice_s = alice.to_str().unwrap();
+    let bob_s = bob.to_str().unwrap();
+    let merged_s = merged.to_str().unwrap();
+    let remerged_s = remerged.to_str().unwrap();
+    let corrupt_s = corrupt.to_str().unwrap();
+
+    let base_actor = "01010101010101010101010101010101";
+    let alice_actor = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
+    let bob_actor = "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b";
+
+    assert_ok(&["create", base_s]);
+    assert_ok(&["set", base_s, "title", "VELM", "--actor", base_actor]);
+    assert_ok(&["sadd", base_s, "tags", "rust", "--actor", base_actor]);
+
+    fs::copy(&base, &alice).unwrap();
+    fs::copy(&base, &bob).unwrap();
+
+    let ha = assert_ok(&["set", alice_s, "status", "ok", "--actor", alice_actor]);
+    let hb = assert_ok(&["sadd", bob_s, "tags", "crdt", "--actor", bob_actor]);
+
+    assert_ok(&["merge", alice_s, bob_s, "-o", merged_s]);
+    let size_before = fs::read(&merged).unwrap().len();
+    let show_before = assert_ok(&["show", merged_s]);
+
+    let cp_summary = assert_ok(&["checkpoint", merged_s]);
+    assert!(cp_summary.contains("4 nodes, 2 heads, 2 keys, 1 sets"));
+
+    let cp_bytes = fs::read(&merged).unwrap();
+    assert!(
+        cp_bytes.len() > size_before,
+        "checkpointed file should be larger ({} vs {size_before})",
+        cp_bytes.len()
+    );
+
+    let show_after = assert_ok(&["show", merged_s]);
+    assert_eq!(show_after, show_before);
+
+    let id_a = &ha.trim()[..12];
+    let id_b = &hb.trim()[..12];
+    let verify = assert_ok(&["verify", merged_s]);
+    assert!(verify.contains("status: OK"));
+    assert!(verify.contains("checkpoints: 1"));
+    assert!(verify.contains(id_a));
+    assert!(verify.contains(id_b));
+
+    let inspect = assert_ok(&["inspect", merged_s]);
+    assert!(inspect.contains("checkpoints: 1"));
+    assert!(inspect.contains("latest checkpoint: nodes=4, max_lamport=3, keys=2, sets=1"));
+    assert!(inspect.contains(id_a));
+    assert!(inspect.contains(id_b));
+
+    // Flip a byte inside the trailing CHECKPOINT chunk (inside payload/CRC near the end).
+    let mut bad = cp_bytes;
+    let last = bad.len() - 6;
+    bad[last] ^= 0x01;
+    fs::write(&corrupt, bad).unwrap();
+
+    for cmd in [&["verify", corrupt_s][..], &["show", corrupt_s][..]] {
+        let out = run_cli(cmd);
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).trim().is_empty());
+    }
+
+    // Merging a checkpointed file emits a clean CHANGE_NODE-only file (checkpoints: 0).
+    assert_ok(&["merge", merged_s, alice_s, "-o", remerged_s]);
+    let reverify = assert_ok(&["verify", remerged_s]);
+    assert!(reverify.contains("status: OK"));
+    assert!(reverify.contains("checkpoints: 0"));
+    assert!(reverify.contains("latest checkpoint heads: none"));
+    assert_eq!(assert_ok(&["show", remerged_s]), show_before);
 }

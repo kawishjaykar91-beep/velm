@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use velm_core::{
-    ActorId, DiffEntry, FORMAT_VERSION, NodeHash, Op, Value, VelmDoc, sha256, verify_velm_bytes,
-    verify_velm_bytes_with_limit,
+    ActorId, DiffEntry, FORMAT_VERSION, NodeHash, Op, Value, VelmDoc, read_checkpoints, sha256,
+    verify_velm_bytes, verify_velm_bytes_with_limit,
 };
 
 const VERSION_BANNER: &str = "velm 0.1.0-dev";
@@ -31,6 +31,7 @@ Usage:
   velm diff <file_a> <file_b>
   velm diff <path> --from <prefix_a> --to <prefix_b>
   velm inspect <path>
+  velm checkpoint <path>
   velm verify <path> [--max-chunk-bytes <n>]
   velm merge <file_a> <file_b> -o <output>
 
@@ -82,6 +83,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "history" => cmd_history(&args[1..]),
         "diff" => cmd_diff(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
+        "checkpoint" => cmd_checkpoint(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
         "merge" => cmd_merge(&args[1..]),
         other => Err(format!(
@@ -515,6 +517,8 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
     let raw = fs::read(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
     let doc =
         VelmDoc::from_bytes(&raw).map_err(|e| format!("invalid `.velm` file `{path}`: {e}"))?;
+    let checkpoints =
+        read_checkpoints(&raw).map_err(|e| format!("invalid `.velm` file `{path}`: {e}"))?;
     let roots = doc.roots();
     let heads = doc.heads();
     let topo = doc.topo_nodes();
@@ -528,6 +532,17 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         roots.len(),
         heads.len()
     );
+    println!("checkpoints: {}", checkpoints.len());
+    if let Some(latest) = checkpoints.last() {
+        let cp_heads = format_short_heads(&latest.heads);
+        println!(
+            "latest checkpoint: nodes={}, max_lamport={}, keys={}, sets={}, heads=[{cp_heads}]",
+            latest.node_count,
+            latest.max_lamport,
+            latest.registers.len(),
+            latest.sets.len()
+        );
+    }
 
     println!("roots:");
     for root in &roots {
@@ -553,6 +568,30 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         );
     }
 
+    Ok(())
+}
+
+fn cmd_checkpoint(args: &[String]) -> Result<(), String> {
+    if args.len() != 1 {
+        return Err("usage: velm checkpoint <path>".to_owned());
+    }
+    let path = &args[0];
+    let doc = load_doc(path)?;
+    let bytes = doc
+        .to_bytes_with_checkpoint()
+        .map_err(|e| format!("failed to encode checkpoint for `{path}`: {e}"))?;
+    write_file_atomic(Path::new(path), &bytes)?;
+
+    let active_keys = doc.materialize().len();
+    let active_sets = doc.materialize_sets().len();
+    println!(
+        "checkpointed {path}: {} bytes, {} nodes, {} heads, {} keys, {} sets",
+        bytes.len(),
+        doc.len(),
+        doc.heads().len(),
+        active_keys,
+        active_sets
+    );
     Ok(())
 }
 
@@ -616,7 +655,24 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
         report.roots.len(),
         report.heads.len()
     );
+    println!("checkpoints: {}", report.checkpoint_count);
+    let cp_heads = match &report.latest_checkpoint_heads {
+        None => "none".to_owned(),
+        Some(heads) => format_short_heads(heads),
+    };
+    println!("latest checkpoint heads: {cp_heads}");
     Ok(())
+}
+
+fn format_short_heads(heads: &[NodeHash]) -> String {
+    if heads.is_empty() {
+        return "(empty)".to_owned();
+    }
+    heads
+        .iter()
+        .map(|h| h.to_string()[..12].to_owned())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn cmd_merge(args: &[String]) -> Result<(), String> {
