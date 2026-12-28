@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     ActorId, ChangeNode, Checkpoint, DEFAULT_MAX_CHUNK_BYTES, DiffEntry, LamportClock, NodeHash,
-    Op, SetDiff, Value, VelmError, decode_velm_chunks, diff_sets, diff_states, encode_velm_file,
-    encode_velm_file_with_checkpoints,
+    Op, SetDiff, Value, VelmError, decode_and_verify_with_limit, diff_sets, diff_states,
+    encode_velm_file, encode_velm_file_with_checkpoints,
 };
 
 /// In-memory Merkle DAG document container with deterministic LWW-Register state.
@@ -166,55 +166,136 @@ impl VelmDoc {
 
     /// Evaluates Causal Add-Wins Observed-Remove Set (OR-Set) state across the DAG.
     ///
-    /// Register and OR-Set namespaces are independent. Keys with no surviving elements
-    /// are omitted from the returned map.
+    /// Uses dense topological indexing and a single reusable epoch array (`O(N)` memory)
+    /// instead of caching full ancestor sets per node. Register and OR-Set namespaces are
+    /// independent, and keys with no surviving elements are omitted from the returned map.
     pub fn materialize_sets(&self) -> BTreeMap<String, BTreeSet<Value>> {
-        let mut adds: BTreeMap<(&str, &Value), Vec<(NodeHash, usize)>> = BTreeMap::new();
-        let mut removes: BTreeMap<(&str, &Value), Vec<(NodeHash, usize)>> = BTreeMap::new();
+        let topo = self.topo_nodes();
+        if topo.is_empty() {
+            return BTreeMap::new();
+        }
 
-        for (node_id, node) in &self.nodes {
-            for (idx, op) in node.ops.iter().enumerate() {
+        let n = topo.len();
+        let mut index_by_id: BTreeMap<NodeHash, usize> = BTreeMap::new();
+        let mut lamports: Vec<u64> = Vec::with_capacity(n);
+        for (idx, (id, node)) in topo.iter().enumerate() {
+            index_by_id.insert(*id, idx);
+            lamports.push(node.lamport);
+        }
+
+        let mut parent_indices: Vec<Vec<usize>> = Vec::with_capacity(n);
+        let mut adds: BTreeMap<(&str, &Value), Vec<(usize, usize)>> = BTreeMap::new();
+        let mut removes: BTreeMap<(&str, &Value), BTreeMap<usize, usize>> = BTreeMap::new();
+
+        for (node_idx, (_, node)) in topo.iter().enumerate() {
+            let parents: Vec<usize> = node
+                .parents
+                .iter()
+                .filter_map(|p| index_by_id.get(p).copied())
+                .collect();
+            parent_indices.push(parents);
+
+            for (op_idx, op) in node.ops.iter().enumerate() {
                 match op {
                     Op::OrSetAdd { key, element } => {
                         adds.entry((key.as_str(), element))
                             .or_default()
-                            .push((*node_id, idx));
+                            .push((node_idx, op_idx));
                     }
                     Op::OrSetRemove { key, element } => {
-                        removes
-                            .entry((key.as_str(), element))
-                            .or_default()
-                            .push((*node_id, idx));
+                        let by_node = removes.entry((key.as_str(), element)).or_default();
+                        by_node
+                            .entry(node_idx)
+                            .and_modify(|max_idx| *max_idx = (*max_idx).max(op_idx))
+                            .or_insert(op_idx);
                     }
                     Op::SetRegister { .. } | Op::DeleteRegister { .. } => {}
                 }
             }
         }
 
-        let mut ancestor_cache: BTreeMap<NodeHash, BTreeSet<NodeHash>> = BTreeMap::new();
-        for rem_tags in removes.values() {
-            for &(rem_node, _) in rem_tags {
-                ancestor_cache
-                    .entry(rem_node)
-                    .or_insert_with(|| self.strict_ancestors_of(rem_node));
-            }
-        }
-
+        let mut seen_epoch = vec![0u64; n];
+        let mut epoch = 0u64;
+        let mut stack: Vec<usize> = Vec::new();
         let mut result: BTreeMap<String, BTreeSet<Value>> = BTreeMap::new();
+
         for ((key, element), add_tags) in adds {
-            let survives = match removes.get(&(key, element)) {
-                None => true,
-                Some(rem_tags) => add_tags.iter().any(|&(add_node, add_idx)| {
-                    !rem_tags.iter().any(|&(rem_node, rem_idx)| {
-                        (add_node == rem_node && add_idx < rem_idx)
-                            || ancestor_cache
-                                .get(&rem_node)
-                                .is_some_and(|anc| anc.contains(&add_node))
-                    })
-                }),
+            let Some(rem_by_node) = removes.get(&(key, element)) else {
+                result
+                    .entry(key.to_owned())
+                    .or_default()
+                    .insert(element.clone());
+                continue;
             };
 
-            if survives {
+            let mut candidate_add_nodes: Vec<usize> = Vec::new();
+            for (add_node, add_idx) in add_tags {
+                let canceled_intra_node = rem_by_node
+                    .get(&add_node)
+                    .is_some_and(|&max_rem_idx| add_idx < max_rem_idx);
+                if !canceled_intra_node {
+                    candidate_add_nodes.push(add_node);
+                }
+            }
+            if candidate_add_nodes.is_empty() {
+                continue;
+            }
+
+            let max_rem_lamport = rem_by_node
+                .keys()
+                .map(|&rem_node| lamports[rem_node])
+                .max()
+                .unwrap_or(0);
+            if candidate_add_nodes
+                .iter()
+                .any(|&add_node| lamports[add_node] >= max_rem_lamport)
+            {
+                result
+                    .entry(key.to_owned())
+                    .or_default()
+                    .insert(element.clone());
+                continue;
+            }
+
+            let min_add_lamport = candidate_add_nodes
+                .iter()
+                .map(|&add_node| lamports[add_node])
+                .min()
+                .unwrap_or(0);
+
+            if epoch == u64::MAX {
+                seen_epoch.fill(0);
+                epoch = 1;
+            } else {
+                epoch += 1;
+            }
+
+            stack.clear();
+            for &rem_node in rem_by_node.keys() {
+                if lamports[rem_node] <= min_add_lamport {
+                    continue;
+                }
+                for &p in &parent_indices[rem_node] {
+                    if lamports[p] >= min_add_lamport && seen_epoch[p] != epoch {
+                        seen_epoch[p] = epoch;
+                        stack.push(p);
+                    }
+                }
+            }
+
+            while let Some(cur) = stack.pop() {
+                for &p in &parent_indices[cur] {
+                    if lamports[p] >= min_add_lamport && seen_epoch[p] != epoch {
+                        seen_epoch[p] = epoch;
+                        stack.push(p);
+                    }
+                }
+            }
+
+            if candidate_add_nodes
+                .iter()
+                .any(|&add_node| seen_epoch[add_node] != epoch)
+            {
                 result
                     .entry(key.to_owned())
                     .or_default()
@@ -223,31 +304,6 @@ impl VelmDoc {
         }
 
         result
-    }
-
-    fn strict_ancestors_of(&self, node_id: NodeHash) -> BTreeSet<NodeHash> {
-        let mut visited = BTreeSet::new();
-        let mut stack = Vec::new();
-
-        if let Some(node) = self.nodes.get(&node_id) {
-            for parent in &node.parents {
-                if visited.insert(*parent) {
-                    stack.push(*parent);
-                }
-            }
-        }
-
-        while let Some(id) = stack.pop() {
-            if let Some(node) = self.nodes.get(&id) {
-                for parent in &node.parents {
-                    if visited.insert(*parent) {
-                        stack.push(*parent);
-                    }
-                }
-            }
-        }
-
-        visited
     }
 
     /// Serializes the document in deterministic topological order as a `.velm` byte stream.
@@ -260,27 +316,14 @@ impl VelmDoc {
         encode_velm_file(&ordered)
     }
 
-    /// Decodes a `.velm` byte stream into a validated `VelmDoc`, accepting chunks in any order.
+    /// Decodes and validates a `.velm` byte stream into a `VelmDoc`, accepting chunks in any order.
     ///
-    /// Any embedded `CHECKPOINT` chunks are semantically verified against the reconstructed DAG.
+    /// Deduplicates `CHANGE_NODE` chunks while streaming, checks parent existence and strict
+    /// Lamport order across the full unique set before inserting, and verifies all embedded
+    /// `CHECKPOINT` chunks against the reconstructed DAG.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, VelmError> {
-        let (_header, nodes, checkpoints) = decode_velm_chunks(bytes, DEFAULT_MAX_CHUNK_BYTES)?;
-        let mut hashed = Vec::with_capacity(nodes.len());
-        for node in nodes {
-            let id = node.node_id()?;
-            hashed.push((id, node));
-        }
-        hashed.sort_by_key(|(id, node)| (node.lamport, *id));
-
-        let mut doc = Self::new();
-        for (_, node) in hashed {
-            doc.insert_node(node)?;
-        }
-
-        for cp in &checkpoints {
-            cp.verify_against_doc(&doc)?;
-        }
-
+        let (doc, _report, _checkpoints) =
+            decode_and_verify_with_limit(bytes, DEFAULT_MAX_CHUNK_BYTES)?;
         Ok(doc)
     }
 
@@ -1451,5 +1494,189 @@ mod tests {
         );
 
         let _ = hb;
+    }
+
+    fn naive_materialize_sets(doc: &VelmDoc) -> BTreeMap<String, BTreeSet<Value>> {
+        let mut adds: BTreeMap<(&str, &Value), Vec<(NodeHash, usize)>> = BTreeMap::new();
+        let mut removes: BTreeMap<(&str, &Value), Vec<(NodeHash, usize)>> = BTreeMap::new();
+
+        for (node_id, node) in &doc.nodes {
+            for (idx, op) in node.ops.iter().enumerate() {
+                match op {
+                    Op::OrSetAdd { key, element } => {
+                        adds.entry((key.as_str(), element))
+                            .or_default()
+                            .push((*node_id, idx));
+                    }
+                    Op::OrSetRemove { key, element } => {
+                        removes
+                            .entry((key.as_str(), element))
+                            .or_default()
+                            .push((*node_id, idx));
+                    }
+                    Op::SetRegister { .. } | Op::DeleteRegister { .. } => {}
+                }
+            }
+        }
+
+        let strict_ancestors = |target: NodeHash| -> BTreeSet<NodeHash> {
+            let mut visited = BTreeSet::new();
+            let mut stack = Vec::new();
+            if let Some(node) = doc.nodes.get(&target) {
+                for p in &node.parents {
+                    if visited.insert(*p) {
+                        stack.push(*p);
+                    }
+                }
+            }
+            while let Some(cur) = stack.pop() {
+                if let Some(node) = doc.nodes.get(&cur) {
+                    for p in &node.parents {
+                        if visited.insert(*p) {
+                            stack.push(*p);
+                        }
+                    }
+                }
+            }
+            visited
+        };
+
+        let mut out: BTreeMap<String, BTreeSet<Value>> = BTreeMap::new();
+        for ((key, elem), add_tags) in adds {
+            let survives = match removes.get(&(key, elem)) {
+                None => true,
+                Some(rem_tags) => add_tags.iter().any(|&(add_node, add_idx)| {
+                    !rem_tags.iter().any(|&(rem_node, rem_idx)| {
+                        (add_node == rem_node && add_idx < rem_idx)
+                            || strict_ancestors(rem_node).contains(&add_node)
+                    })
+                }),
+            };
+            if survives {
+                out.entry(key.to_owned()).or_default().insert(elem.clone());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn materialize_sets_matches_naive_reference_oracle() {
+        let mut rng = XorShift64::new(0x0E7A_C1E5_2026_026A);
+        let keys = ["k1", "k2"];
+        let elems = [
+            Value::Null,
+            Value::Bool(true),
+            Value::I64(1),
+            Value::Utf8String("x".to_owned()),
+            Value::Utf8String("y".to_owned()),
+        ];
+        let actors = [actor(0x01), actor(0x02), actor(0x03)];
+
+        for trial in 0..80u64 {
+            let mut replicas = [VelmDoc::new(), VelmDoc::new(), VelmDoc::new()];
+            let steps = 6 + rng.next_usize(12);
+
+            for _ in 0..steps {
+                let r = rng.next_usize(3);
+                let act = actors[rng.next_usize(actors.len())];
+                let op_count = 1 + rng.next_usize(4);
+                let mut ops = Vec::with_capacity(op_count);
+                for _ in 0..op_count {
+                    let key = keys[rng.next_usize(keys.len())];
+                    let elem = elems[rng.next_usize(elems.len())].clone();
+                    if rng.next_u64() & 1 == 0 {
+                        ops.push(sadd(key, elem));
+                    } else {
+                        ops.push(srem(key, elem));
+                    }
+                }
+                replicas[r].commit_ops(act, ops).unwrap();
+
+                if rng.next_usize(3) == 0 {
+                    let src = rng.next_usize(3);
+                    let dst = rng.next_usize(3);
+                    if src != dst {
+                        replicas[dst] = replicas[dst].merge(&replicas[src]).unwrap();
+                    }
+                }
+
+                assert_eq!(
+                    replicas[r].materialize_sets(),
+                    naive_materialize_sets(&replicas[r]),
+                    "trial {trial}: mismatch during edits"
+                );
+            }
+
+            let merged = replicas[0]
+                .merge(&replicas[1])
+                .unwrap()
+                .merge(&replicas[2])
+                .unwrap();
+            assert_eq!(
+                merged.materialize_sets(),
+                naive_materialize_sets(&merged),
+                "trial {trial}: mismatch after full merge"
+            );
+        }
+    }
+
+    #[test]
+    fn materialize_sets_handles_1000_node_linear_chain() {
+        let mut doc = VelmDoc::new();
+        let a = actor(0x01);
+
+        // Build a 1,000-node chain with repeated removes of the same element plus distinct keys.
+        let mut prev_heads = Vec::new();
+        for step in 0..1000u64 {
+            let ops = if step == 0 {
+                vec![
+                    sadd("shared", Value::I64(0)),
+                    sadd("kept", Value::I64(1)),
+                    sadd("churn", Value::Utf8String("v".to_owned())),
+                ]
+            } else if step == 999 {
+                vec![
+                    srem("shared", Value::I64(0)),
+                    sadd("churn", Value::Utf8String("v".to_owned())),
+                    sadd("final", Value::Bool(true)),
+                ]
+            } else {
+                let mut ops = vec![
+                    srem("shared", Value::I64(0)),
+                    srem("churn", Value::Utf8String("v".to_owned())),
+                    sadd(&format!("k{}", step % 20), Value::I64(step as i64)),
+                ];
+                if step % 2 == 0 {
+                    ops.push(srem(
+                        &format!("k{}", step % 20),
+                        Value::I64((step - 1) as i64),
+                    ));
+                }
+                ops
+            };
+
+            let id = doc
+                .insert_node(ChangeNode {
+                    actor_id: a,
+                    lamport: step + 1,
+                    parents: prev_heads,
+                    ops,
+                })
+                .unwrap();
+            prev_heads = vec![id];
+        }
+
+        let sets = doc.materialize_sets();
+        assert!(!sets.contains_key("shared"));
+        assert_eq!(sets.get("kept"), Some(&BTreeSet::from([Value::I64(1)])));
+        assert_eq!(
+            sets.get("churn"),
+            Some(&BTreeSet::from([Value::Utf8String("v".to_owned())]))
+        );
+        assert_eq!(
+            sets.get("final"),
+            Some(&BTreeSet::from([Value::Bool(true)]))
+        );
+        assert_eq!(sets.get("k1").map(BTreeSet::len), Some(50));
     }
 }

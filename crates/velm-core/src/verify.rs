@@ -58,6 +58,16 @@ pub fn verify_velm_bytes_with_limit(
     bytes: &[u8],
     max_chunk_bytes: u32,
 ) -> Result<VerifyReport, VelmError> {
+    let (_doc, report, _checkpoints) = decode_and_verify_with_limit(bytes, max_chunk_bytes)?;
+    Ok(report)
+}
+
+/// Streams, deduplicates, and verifies a `.velm` byte stream in a single pass,
+/// returning the reconstructed `VelmDoc`, `VerifyReport`, and decoded `CHECKPOINT`s.
+pub fn decode_and_verify_with_limit(
+    bytes: &[u8],
+    max_chunk_bytes: u32,
+) -> Result<(VelmDoc, VerifyReport, Vec<Checkpoint>), VelmError> {
     let header = decode_header(bytes)?;
 
     let mut offset = HEADER_LEN;
@@ -117,8 +127,26 @@ pub fn verify_velm_bytes_with_limit(
         doc.insert_node(node)?;
     }
 
+    let mut verified_cache: BTreeMap<&[NodeHash], &Checkpoint> = BTreeMap::new();
     for cp in &checkpoints {
-        cp.verify_against_doc(&doc)?;
+        if let Some(cached) = verified_cache.get(cp.heads.as_slice()) {
+            cp.validate_structure()?;
+            if cp.node_count != cached.node_count {
+                return Err(VelmError::CheckpointMismatch("node_count"));
+            }
+            if cp.max_lamport != cached.max_lamport {
+                return Err(VelmError::CheckpointMismatch("max_lamport"));
+            }
+            if cp.registers != cached.registers {
+                return Err(VelmError::CheckpointMismatch("registers"));
+            }
+            if cp.sets != cached.sets {
+                return Err(VelmError::CheckpointMismatch("sets"));
+            }
+        } else {
+            cp.verify_against_doc(&doc)?;
+            verified_cache.insert(cp.heads.as_slice(), cp);
+        }
     }
 
     let checkpoint_count = checkpoints.len();
@@ -127,7 +155,7 @@ pub fn verify_velm_bytes_with_limit(
     let roots = doc.roots();
     let heads = doc.heads();
 
-    Ok(VerifyReport {
+    let report = VerifyReport {
         byte_len: bytes.len(),
         header,
         chunk_count,
@@ -140,7 +168,9 @@ pub fn verify_velm_bytes_with_limit(
         max_lamport,
         roots,
         heads,
-    })
+    };
+
+    Ok((doc, report, checkpoints))
 }
 
 #[cfg(test)]
@@ -503,5 +533,101 @@ mod tests {
             verify_velm_bytes_with_limit(&bytes, 16),
             Err(VelmError::ChunkTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn repeated_checkpoints_use_cache_and_catch_tampered_duplicates() {
+        let (doc, _, heads) = build_forked_merged_doc();
+        let nodes: Vec<ChangeNode> = doc
+            .topo_nodes()
+            .into_iter()
+            .map(|(_, n)| n.clone())
+            .collect();
+        let cp = doc.checkpoint().unwrap();
+
+        // Duplicate identical valid checkpoint chunks succeed cleanly.
+        let dup_cp_bytes =
+            encode_velm_file_with_checkpoints(&nodes, &[cp.clone(), cp.clone()]).unwrap();
+        let (decoded_doc, report, cps) =
+            decode_and_verify_with_limit(&dup_cp_bytes, DEFAULT_MAX_CHUNK_BYTES).unwrap();
+        assert_eq!(decoded_doc, doc);
+        assert_eq!(report.checkpoint_count, 2);
+        assert_eq!(report.latest_checkpoint_heads, Some(heads));
+        assert_eq!(cps.len(), 2);
+
+        // Tampered second checkpoint sharing the same `heads` reports exact mismatch variants.
+        let mut bad_count = cp.clone();
+        bad_count.node_count += 1;
+        let bytes = encode_velm_file_with_checkpoints(&nodes, &[cp.clone(), bad_count]).unwrap();
+        assert_eq!(
+            decode_and_verify_with_limit(&bytes, DEFAULT_MAX_CHUNK_BYTES),
+            Err(VelmError::CheckpointMismatch("node_count"))
+        );
+
+        let mut bad_lamport = cp.clone();
+        bad_lamport.max_lamport += 1;
+        let bytes = encode_velm_file_with_checkpoints(&nodes, &[cp.clone(), bad_lamport]).unwrap();
+        assert_eq!(
+            decode_and_verify_with_limit(&bytes, DEFAULT_MAX_CHUNK_BYTES),
+            Err(VelmError::CheckpointMismatch("max_lamport"))
+        );
+
+        let mut bad_regs = cp.clone();
+        bad_regs
+            .registers
+            .insert("tampered".to_owned(), Value::Bool(true));
+        let bytes = encode_velm_file_with_checkpoints(&nodes, &[cp.clone(), bad_regs]).unwrap();
+        assert_eq!(
+            decode_and_verify_with_limit(&bytes, DEFAULT_MAX_CHUNK_BYTES),
+            Err(VelmError::CheckpointMismatch("registers"))
+        );
+
+        let mut bad_sets = cp.clone();
+        bad_sets
+            .sets
+            .entry("tags".to_owned())
+            .or_default()
+            .insert(Value::Utf8String("tampered".to_owned()));
+        let bytes = encode_velm_file_with_checkpoints(&nodes, &[cp, bad_sets]).unwrap();
+        assert_eq!(
+            decode_and_verify_with_limit(&bytes, DEFAULT_MAX_CHUNK_BYTES),
+            Err(VelmError::CheckpointMismatch("sets"))
+        );
+    }
+
+    #[test]
+    fn from_bytes_matches_verify_on_lower_child_lamport_and_duplicate_nodes() {
+        let parent = ChangeNode {
+            actor_id: actor(0x01),
+            lamport: 5,
+            parents: vec![],
+            ops: vec![set_op("p", Value::I64(1))],
+        };
+        let parent_id = parent.node_id().unwrap();
+        let lower_child = ChangeNode {
+            actor_id: actor(0x02),
+            lamport: 3,
+            parents: vec![parent_id],
+            ops: vec![],
+        };
+        let bad_bytes = encode_velm_file(&[parent.clone(), lower_child]).unwrap();
+
+        let expected_err = VelmError::LamportOrderViolation {
+            node_lamport: 3,
+            parent_lamport: 5,
+        };
+        assert_eq!(verify_velm_bytes(&bad_bytes), Err(expected_err.clone()));
+        assert_eq!(VelmDoc::from_bytes(&bad_bytes), Err(expected_err));
+
+        // Repeated duplicate CHANGE_NODE chunks still decode and verify accurately.
+        let dup_bytes = encode_velm_file(&[parent.clone(), parent.clone(), parent]).unwrap();
+        let (doc, report, cps) =
+            decode_and_verify_with_limit(&dup_bytes, DEFAULT_MAX_CHUNK_BYTES).unwrap();
+        assert_eq!(doc.len(), 1);
+        assert_eq!(report.chunk_count, 3);
+        assert_eq!(report.unique_node_count, 1);
+        assert_eq!(report.duplicate_node_count, 2);
+        assert!(cps.is_empty());
+        assert_eq!(VelmDoc::from_bytes(&dup_bytes).unwrap(), doc);
     }
 }

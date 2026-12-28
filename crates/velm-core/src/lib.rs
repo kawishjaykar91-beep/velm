@@ -26,7 +26,10 @@ pub use op::Op;
 pub use sha256::sha256;
 pub use types::{ActorId, LamportClock, NodeHash};
 pub use value::Value;
-pub use verify::{VerifyReport, read_checkpoints, verify_velm_bytes, verify_velm_bytes_with_limit};
+pub use verify::{
+    VerifyReport, decode_and_verify_with_limit, read_checkpoints, verify_velm_bytes,
+    verify_velm_bytes_with_limit,
+};
 
 pub const FORMAT_VERSION: u8 = 1;
 pub const MAGIC_BYTES: &[u8; 4] = b"VELM";
