@@ -38,6 +38,16 @@ pub enum VelmError {
     InvalidNodePrefix(String),
     NodePrefixNotFound(String),
     AmbiguousNodePrefix(String),
+    TooManyHeads,
+    UnsortedOrDuplicateCheckpointHeads,
+    UnsortedOrDuplicateCheckpointKeys,
+    EmptyCheckpointSet,
+    UnsortedOrDuplicateCheckpointElements,
+    CheckpointEmptyHeadsNonZero,
+    CheckpointMissingHead(NodeHash),
+    CheckpointNonMinimalHeads,
+    CheckpointMismatch(&'static str),
+    TooManyEntries,
 }
 
 impl fmt::Display for VelmError {
@@ -103,6 +113,32 @@ impl fmt::Display for VelmError {
             Self::AmbiguousNodePrefix(prefix) => {
                 write!(f, "node ID prefix `{prefix}` matches multiple nodes")
             }
+            Self::TooManyHeads => f.write_str("checkpoint head count exceeds u16::MAX"),
+            Self::UnsortedOrDuplicateCheckpointHeads => f.write_str(
+                "checkpoint heads must be strictly sorted ascending with no duplicates",
+            ),
+            Self::UnsortedOrDuplicateCheckpointKeys => {
+                f.write_str("checkpoint keys must be strictly sorted ascending with no duplicates")
+            }
+            Self::EmptyCheckpointSet => {
+                f.write_str("checkpoint OR-Set entry must contain at least one element")
+            }
+            Self::UnsortedOrDuplicateCheckpointElements => f.write_str(
+                "checkpoint OR-Set elements must be strictly sorted ascending with no duplicates",
+            ),
+            Self::CheckpointEmptyHeadsNonZero => f.write_str(
+                "checkpoint with empty heads must have zero node_count, max_lamport, registers, and sets",
+            ),
+            Self::CheckpointMissingHead(id) => {
+                write!(f, "checkpoint head node not found in DAG: {id}")
+            }
+            Self::CheckpointNonMinimalHeads => {
+                f.write_str("checkpoint heads are not minimal for the covered sub-document")
+            }
+            Self::CheckpointMismatch(field) => {
+                write!(f, "checkpoint mismatch against DAG for `{field}`")
+            }
+            Self::TooManyEntries => f.write_str("checkpoint entry count exceeds u32::MAX"),
         }
     }
 }

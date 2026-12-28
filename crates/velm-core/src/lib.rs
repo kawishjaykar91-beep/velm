@@ -1,3 +1,4 @@
+pub mod checkpoint;
 pub mod codec;
 pub mod crc32;
 pub mod dag;
@@ -10,9 +11,12 @@ pub mod types;
 pub mod value;
 pub mod verify;
 
+pub use checkpoint::Checkpoint;
 pub use codec::{
-    ChunkType, FileHeader, RawChunk, decode_chunk, decode_header, decode_node_body,
-    decode_velm_file, encode_chunk, encode_header, encode_node_body, encode_velm_file,
+    ChunkType, FileHeader, RawChunk, decode_checkpoint_payload, decode_chunk, decode_header,
+    decode_node_body, decode_velm_chunks, decode_velm_file, encode_checkpoint_payload,
+    encode_chunk, encode_header, encode_node_body, encode_velm_file,
+    encode_velm_file_with_checkpoints,
 };
 pub use dag::VelmDoc;
 pub use diff::{DiffEntry, SetDiff, diff_sets, diff_states};
@@ -22,7 +26,7 @@ pub use op::Op;
 pub use sha256::sha256;
 pub use types::{ActorId, LamportClock, NodeHash};
 pub use value::Value;
-pub use verify::{VerifyReport, verify_velm_bytes, verify_velm_bytes_with_limit};
+pub use verify::{VerifyReport, read_checkpoints, verify_velm_bytes, verify_velm_bytes_with_limit};
 
 pub const FORMAT_VERSION: u8 = 1;
 pub const MAGIC_BYTES: &[u8; 4] = b"VELM";

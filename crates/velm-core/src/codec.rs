@@ -1,13 +1,17 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::crc32::crc32;
 use crate::{
-    ActorId, ChangeNode, DEFAULT_MAX_CHUNK_BYTES, FORMAT_VERSION, HEADER_LEN, MAGIC_BYTES,
-    NodeHash, Op, Value, VelmError,
+    ActorId, ChangeNode, Checkpoint, DEFAULT_MAX_CHUNK_BYTES, FORMAT_VERSION, HEADER_LEN,
+    MAGIC_BYTES, NodeHash, Op, Value, VelmError,
 };
 
 const CHUNK_FRAME_OVERHEAD: usize = 1 + 4 + 4;
 const ACTOR_ID_LEN: usize = 16;
 const NODE_HASH_LEN: usize = 32;
 const MIN_ENCODED_OP_LEN: usize = 1 + 2 + 1;
+const MIN_CHECKPOINT_REG_LEN: usize = 2 + 1 + 1;
+const MIN_CHECKPOINT_SET_LEN: usize = 2 + 1 + 4 + 1;
 
 /// Parsed representation of the 16-byte `.velm` File Header (Section 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,8 +342,166 @@ fn decode_value(cursor: &mut Cursor<'_>) -> Result<Value, VelmError> {
     }
 }
 
+/// Encodes a canonical `CHECKPOINT` chunk payload (Section 6 of `spec/v0.1-format.md`).
+pub fn encode_checkpoint_payload(cp: &Checkpoint) -> Result<Vec<u8>, VelmError> {
+    cp.validate_structure()?;
+
+    let head_count = u16::try_from(cp.heads.len()).map_err(|_| VelmError::TooManyHeads)?;
+    let register_count =
+        u32::try_from(cp.registers.len()).map_err(|_| VelmError::TooManyEntries)?;
+    let set_count = u32::try_from(cp.sets.len()).map_err(|_| VelmError::TooManyEntries)?;
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&head_count.to_le_bytes());
+    for head in &cp.heads {
+        out.extend_from_slice(head.as_bytes());
+    }
+    out.extend_from_slice(&cp.node_count.to_le_bytes());
+    out.extend_from_slice(&cp.max_lamport.to_le_bytes());
+
+    out.extend_from_slice(&register_count.to_le_bytes());
+    for (key, value) in &cp.registers {
+        let key_len = u16::try_from(key.len()).map_err(|_| VelmError::KeyTooLong)?;
+        out.extend_from_slice(&key_len.to_le_bytes());
+        out.extend_from_slice(key.as_bytes());
+        encode_value(value, &mut out)?;
+    }
+
+    out.extend_from_slice(&set_count.to_le_bytes());
+    for (key, elements) in &cp.sets {
+        let key_len = u16::try_from(key.len()).map_err(|_| VelmError::KeyTooLong)?;
+        let elem_count = u32::try_from(elements.len()).map_err(|_| VelmError::TooManyEntries)?;
+        out.extend_from_slice(&key_len.to_le_bytes());
+        out.extend_from_slice(key.as_bytes());
+        out.extend_from_slice(&elem_count.to_le_bytes());
+        for element in elements {
+            encode_value(element, &mut out)?;
+        }
+    }
+
+    Ok(out)
+}
+
+/// Decodes and validates a canonical `CHECKPOINT` chunk payload (Section 6).
+pub fn decode_checkpoint_payload(bytes: &[u8]) -> Result<Checkpoint, VelmError> {
+    let mut cursor = Cursor::new(bytes);
+
+    let head_count = usize::from(cursor.read_u16()?);
+    let heads_bytes = head_count
+        .checked_mul(NODE_HASH_LEN)
+        .ok_or(VelmError::UnexpectedEof)?;
+    if cursor.remaining().len() < heads_bytes {
+        return Err(VelmError::UnexpectedEof);
+    }
+
+    let mut heads = Vec::with_capacity(head_count);
+    let mut prev_head: Option<NodeHash> = None;
+    for _ in 0..head_count {
+        let head = NodeHash::new(cursor.read_array::<NODE_HASH_LEN>()?);
+        if let Some(prev) = prev_head
+            && head <= prev
+        {
+            return Err(VelmError::UnsortedOrDuplicateCheckpointHeads);
+        }
+        prev_head = Some(head);
+        heads.push(head);
+    }
+
+    let node_count = cursor.read_u32()?;
+    let max_lamport = cursor.read_u64()?;
+
+    let register_count =
+        usize::try_from(cursor.read_u32()?).map_err(|_| VelmError::UnexpectedEof)?;
+    let min_regs_bytes = register_count
+        .checked_mul(MIN_CHECKPOINT_REG_LEN)
+        .ok_or(VelmError::UnexpectedEof)?;
+    if cursor.remaining().len() < min_regs_bytes {
+        return Err(VelmError::UnexpectedEof);
+    }
+
+    let mut registers = BTreeMap::new();
+    let mut prev_reg_key: Option<String> = None;
+    for _ in 0..register_count {
+        let key = decode_key(&mut cursor)?;
+        if let Some(ref prev) = prev_reg_key
+            && key.as_bytes() <= prev.as_bytes()
+        {
+            return Err(VelmError::UnsortedOrDuplicateCheckpointKeys);
+        }
+        let value = decode_value(&mut cursor)?;
+        prev_reg_key = Some(key.clone());
+        registers.insert(key, value);
+    }
+
+    let set_count = usize::try_from(cursor.read_u32()?).map_err(|_| VelmError::UnexpectedEof)?;
+    let min_sets_bytes = set_count
+        .checked_mul(MIN_CHECKPOINT_SET_LEN)
+        .ok_or(VelmError::UnexpectedEof)?;
+    if cursor.remaining().len() < min_sets_bytes {
+        return Err(VelmError::UnexpectedEof);
+    }
+
+    let mut sets = BTreeMap::new();
+    let mut prev_set_key: Option<String> = None;
+    for _ in 0..set_count {
+        let key = decode_key(&mut cursor)?;
+        if let Some(ref prev) = prev_set_key
+            && key.as_bytes() <= prev.as_bytes()
+        {
+            return Err(VelmError::UnsortedOrDuplicateCheckpointKeys);
+        }
+
+        let elem_count =
+            usize::try_from(cursor.read_u32()?).map_err(|_| VelmError::UnexpectedEof)?;
+        if elem_count == 0 {
+            return Err(VelmError::EmptyCheckpointSet);
+        }
+        if cursor.remaining().len() < elem_count {
+            return Err(VelmError::UnexpectedEof);
+        }
+
+        let mut elements = BTreeSet::new();
+        let mut prev_elem: Option<Value> = None;
+        for _ in 0..elem_count {
+            let elem = decode_value(&mut cursor)?;
+            if let Some(ref prev) = prev_elem
+                && elem <= *prev
+            {
+                return Err(VelmError::UnsortedOrDuplicateCheckpointElements);
+            }
+            prev_elem = Some(elem.clone());
+            elements.insert(elem);
+        }
+
+        prev_set_key = Some(key.clone());
+        sets.insert(key, elements);
+    }
+
+    if !cursor.is_empty() {
+        return Err(VelmError::TrailingBytes);
+    }
+
+    let cp = Checkpoint {
+        heads,
+        node_count,
+        max_lamport,
+        registers,
+        sets,
+    };
+    cp.validate_structure()?;
+    Ok(cp)
+}
+
 /// Encodes a complete `v0.1-alpha` `.velm` file (header + `CHANGE_NODE` chunks).
 pub fn encode_velm_file(nodes: &[ChangeNode]) -> Result<Vec<u8>, VelmError> {
+    encode_velm_file_with_checkpoints(nodes, &[])
+}
+
+/// Encodes a `v0.1-alpha` `.velm` file with `CHANGE_NODE` chunks followed by `CHECKPOINT` chunks.
+pub fn encode_velm_file_with_checkpoints(
+    nodes: &[ChangeNode],
+    checkpoints: &[Checkpoint],
+) -> Result<Vec<u8>, VelmError> {
     let header = encode_header(&FileHeader::v0_1())?;
     let mut out = Vec::from(header);
 
@@ -352,24 +514,50 @@ pub fn encode_velm_file(nodes: &[ChangeNode]) -> Result<Vec<u8>, VelmError> {
         out.extend_from_slice(&chunk);
     }
 
+    for cp in checkpoints {
+        let payload = encode_checkpoint_payload(cp)?;
+        let chunk = encode_chunk(&RawChunk {
+            chunk_type: ChunkType::Checkpoint,
+            payload,
+        })?;
+        out.extend_from_slice(&chunk);
+    }
+
     Ok(out)
+}
+
+/// Decodes a `v0.1-alpha` `.velm` file accepting `CHANGE_NODE` and `CHECKPOINT` chunks.
+pub fn decode_velm_chunks(
+    bytes: &[u8],
+    max_chunk_bytes: u32,
+) -> Result<(FileHeader, Vec<ChangeNode>, Vec<Checkpoint>), VelmError> {
+    let header = decode_header(bytes)?;
+    let mut offset = HEADER_LEN;
+    let mut nodes = Vec::new();
+    let mut checkpoints = Vec::new();
+
+    while offset < bytes.len() {
+        let (chunk, consumed) = decode_chunk(&bytes[offset..], max_chunk_bytes)?;
+        match chunk.chunk_type {
+            ChunkType::ChangeNode => {
+                nodes.push(decode_node_body(&chunk.payload)?);
+            }
+            ChunkType::Checkpoint => {
+                checkpoints.push(decode_checkpoint_payload(&chunk.payload)?);
+            }
+            other => {
+                return Err(VelmError::UnsupportedChunkType(other as u8));
+            }
+        }
+        offset += consumed;
+    }
+
+    Ok((header, nodes, checkpoints))
 }
 
 /// Decodes a complete `v0.1-alpha` `.velm` file using `DEFAULT_MAX_CHUNK_BYTES`.
 pub fn decode_velm_file(bytes: &[u8]) -> Result<Vec<ChangeNode>, VelmError> {
-    let _header = decode_header(bytes)?;
-    let mut offset = HEADER_LEN;
-    let mut nodes = Vec::new();
-
-    while offset < bytes.len() {
-        let (chunk, consumed) = decode_chunk(&bytes[offset..], DEFAULT_MAX_CHUNK_BYTES)?;
-        if chunk.chunk_type != ChunkType::ChangeNode {
-            return Err(VelmError::UnsupportedChunkType(chunk.chunk_type as u8));
-        }
-        nodes.push(decode_node_body(&chunk.payload)?);
-        offset += consumed;
-    }
-
+    let (_header, nodes, _checkpoints) = decode_velm_chunks(bytes, DEFAULT_MAX_CHUNK_BYTES)?;
     Ok(nodes)
 }
 
@@ -742,17 +930,17 @@ mod tests {
         let encoded = encode_velm_file(&nodes).unwrap();
         assert_eq!(decode_velm_file(&encoded).unwrap(), nodes);
 
-        // Header followed by a valid reserved Checkpoint chunk must be rejected in v0.1-alpha.
-        let mut with_checkpoint = Vec::from(GOLDEN_HEADER);
-        let checkpoint_chunk = encode_chunk(&RawChunk {
-            chunk_type: ChunkType::Checkpoint,
+        // Header followed by a valid reserved Metadata chunk must be rejected in v0.1-alpha.
+        let mut with_metadata = Vec::from(GOLDEN_HEADER);
+        let metadata_chunk = encode_chunk(&RawChunk {
+            chunk_type: ChunkType::Metadata,
             payload: vec![1, 2, 3],
         })
         .unwrap();
-        with_checkpoint.extend_from_slice(&checkpoint_chunk);
+        with_metadata.extend_from_slice(&metadata_chunk);
         assert_eq!(
-            decode_velm_file(&with_checkpoint),
-            Err(VelmError::UnsupportedChunkType(0x02))
+            decode_velm_file(&with_metadata),
+            Err(VelmError::UnsupportedChunkType(0x03))
         );
     }
 
@@ -850,5 +1038,204 @@ mod tests {
         let mut empty_key_add = base_prefix(1);
         empty_key_add.extend_from_slice(&[0x03, 0x00, 0x00, 0x00]);
         assert_eq!(decode_node_body(&empty_key_add), Err(VelmError::EmptyKey));
+    }
+
+    #[test]
+    fn checkpoint_payload_round_trip_and_rejections() {
+        let empty = Checkpoint {
+            heads: vec![],
+            node_count: 0,
+            max_lamport: 0,
+            registers: BTreeMap::new(),
+            sets: BTreeMap::new(),
+        };
+        let empty_bytes = encode_checkpoint_payload(&empty).unwrap();
+        assert_eq!(decode_checkpoint_payload(&empty_bytes).unwrap(), empty);
+
+        let mut registers = BTreeMap::new();
+        registers.insert("a_null".to_owned(), Value::Null);
+        registers.insert("b_bool".to_owned(), Value::Bool(true));
+        registers.insert("c_i64".to_owned(), Value::I64(-42));
+        registers.insert("d_bytes".to_owned(), Value::Bytes(vec![0xde, 0xad]));
+        registers.insert("e_str".to_owned(), Value::Utf8String("velm".to_owned()));
+
+        let mut sets = BTreeMap::new();
+        sets.insert(
+            "tags".to_owned(),
+            BTreeSet::from([
+                Value::Null,
+                Value::Bool(false),
+                Value::I64(7),
+                Value::Bytes(vec![1]),
+                Value::Utf8String("rust".to_owned()),
+            ]),
+        );
+
+        let cp = Checkpoint {
+            heads: vec![NodeHash::new([0x01; 32]), NodeHash::new([0x02; 32])],
+            node_count: 5,
+            max_lamport: 4,
+            registers,
+            sets,
+        };
+        let encoded = encode_checkpoint_payload(&cp).unwrap();
+        assert_eq!(decode_checkpoint_payload(&encoded).unwrap(), cp);
+
+        // Trailing bytes rejected.
+        let mut trailing = encoded;
+        trailing.push(0x00);
+        assert_eq!(
+            decode_checkpoint_payload(&trailing),
+            Err(VelmError::TrailingBytes)
+        );
+
+        // Unsorted and duplicate heads.
+        let mut unsorted_heads = Vec::new();
+        unsorted_heads.extend_from_slice(&2u16.to_le_bytes());
+        unsorted_heads.extend_from_slice(&[0x02; 32]);
+        unsorted_heads.extend_from_slice(&[0x01; 32]);
+        unsorted_heads.extend_from_slice(&2u32.to_le_bytes());
+        unsorted_heads.extend_from_slice(&1u64.to_le_bytes());
+        unsorted_heads.extend_from_slice(&0u32.to_le_bytes());
+        unsorted_heads.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            decode_checkpoint_payload(&unsorted_heads),
+            Err(VelmError::UnsortedOrDuplicateCheckpointHeads)
+        );
+
+        let mut dup_heads = Vec::new();
+        dup_heads.extend_from_slice(&2u16.to_le_bytes());
+        dup_heads.extend_from_slice(&[0x01; 32]);
+        dup_heads.extend_from_slice(&[0x01; 32]);
+        dup_heads.extend_from_slice(&2u32.to_le_bytes());
+        dup_heads.extend_from_slice(&1u64.to_le_bytes());
+        dup_heads.extend_from_slice(&0u32.to_le_bytes());
+        dup_heads.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            decode_checkpoint_payload(&dup_heads),
+            Err(VelmError::UnsortedOrDuplicateCheckpointHeads)
+        );
+
+        // Unsorted register keys.
+        let mut unsorted_reg = Vec::new();
+        unsorted_reg.extend_from_slice(&1u16.to_le_bytes());
+        unsorted_reg.extend_from_slice(&[0x01; 32]);
+        unsorted_reg.extend_from_slice(&1u32.to_le_bytes());
+        unsorted_reg.extend_from_slice(&1u64.to_le_bytes());
+        unsorted_reg.extend_from_slice(&2u32.to_le_bytes());
+        unsorted_reg.extend_from_slice(&[0x01, 0x00, b'b', 0x00]);
+        unsorted_reg.extend_from_slice(&[0x01, 0x00, b'a', 0x00]);
+        unsorted_reg.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            decode_checkpoint_payload(&unsorted_reg),
+            Err(VelmError::UnsortedOrDuplicateCheckpointKeys)
+        );
+
+        // Duplicate set keys.
+        let mut dup_set_key = Vec::new();
+        dup_set_key.extend_from_slice(&1u16.to_le_bytes());
+        dup_set_key.extend_from_slice(&[0x01; 32]);
+        dup_set_key.extend_from_slice(&1u32.to_le_bytes());
+        dup_set_key.extend_from_slice(&1u64.to_le_bytes());
+        dup_set_key.extend_from_slice(&0u32.to_le_bytes());
+        dup_set_key.extend_from_slice(&2u32.to_le_bytes());
+        dup_set_key.extend_from_slice(&[0x01, 0x00, b's', 1, 0, 0, 0, 0x00]);
+        dup_set_key.extend_from_slice(&[0x01, 0x00, b's', 1, 0, 0, 0, 0x00]);
+        assert_eq!(
+            decode_checkpoint_payload(&dup_set_key),
+            Err(VelmError::UnsortedOrDuplicateCheckpointKeys)
+        );
+
+        // Empty set entry (element_count == 0).
+        let mut empty_set = Vec::new();
+        empty_set.extend_from_slice(&1u16.to_le_bytes());
+        empty_set.extend_from_slice(&[0x01; 32]);
+        empty_set.extend_from_slice(&1u32.to_le_bytes());
+        empty_set.extend_from_slice(&1u64.to_le_bytes());
+        empty_set.extend_from_slice(&0u32.to_le_bytes());
+        empty_set.extend_from_slice(&1u32.to_le_bytes());
+        empty_set.extend_from_slice(&[0x01, 0x00, b's', 0, 0, 0, 0, 0x00]); // padded to min len
+        assert_eq!(
+            decode_checkpoint_payload(&empty_set),
+            Err(VelmError::EmptyCheckpointSet)
+        );
+
+        // Unsorted and duplicate set elements.
+        let mut unsorted_elems = Vec::new();
+        unsorted_elems.extend_from_slice(&1u16.to_le_bytes());
+        unsorted_elems.extend_from_slice(&[0x01; 32]);
+        unsorted_elems.extend_from_slice(&1u32.to_le_bytes());
+        unsorted_elems.extend_from_slice(&1u64.to_le_bytes());
+        unsorted_elems.extend_from_slice(&0u32.to_le_bytes());
+        unsorted_elems.extend_from_slice(&1u32.to_le_bytes());
+        unsorted_elems.extend_from_slice(&[0x01, 0x00, b's', 2, 0, 0, 0, 0x01, 0x01, 0x01, 0x00]);
+        assert_eq!(
+            decode_checkpoint_payload(&unsorted_elems),
+            Err(VelmError::UnsortedOrDuplicateCheckpointElements)
+        );
+
+        let mut dup_elems = Vec::new();
+        dup_elems.extend_from_slice(&1u16.to_le_bytes());
+        dup_elems.extend_from_slice(&[0x01; 32]);
+        dup_elems.extend_from_slice(&1u32.to_le_bytes());
+        dup_elems.extend_from_slice(&1u64.to_le_bytes());
+        dup_elems.extend_from_slice(&0u32.to_le_bytes());
+        dup_elems.extend_from_slice(&1u32.to_le_bytes());
+        dup_elems.extend_from_slice(&[0x01, 0x00, b's', 2, 0, 0, 0, 0x00, 0x00]);
+        assert_eq!(
+            decode_checkpoint_payload(&dup_elems),
+            Err(VelmError::UnsortedOrDuplicateCheckpointElements)
+        );
+
+        // Non-zero empty-head metadata.
+        let mut bad_empty = empty_bytes;
+        bad_empty[2] = 1; // node_count = 1 while head_count = 0
+        assert_eq!(
+            decode_checkpoint_payload(&bad_empty),
+            Err(VelmError::CheckpointEmptyHeadsNonZero)
+        );
+
+        // Absurd counts must return UnexpectedEof without allocating/panicking.
+        let mut absurd_heads = Vec::new();
+        absurd_heads.extend_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(
+            decode_checkpoint_payload(&absurd_heads),
+            Err(VelmError::UnexpectedEof)
+        );
+
+        let mut absurd_regs = Vec::new();
+        absurd_regs.extend_from_slice(&0u16.to_le_bytes());
+        absurd_regs.extend_from_slice(&0u32.to_le_bytes());
+        absurd_regs.extend_from_slice(&0u64.to_le_bytes());
+        absurd_regs.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            decode_checkpoint_payload(&absurd_regs),
+            Err(VelmError::UnexpectedEof)
+        );
+
+        let mut absurd_sets = Vec::new();
+        absurd_sets.extend_from_slice(&0u16.to_le_bytes());
+        absurd_sets.extend_from_slice(&0u32.to_le_bytes());
+        absurd_sets.extend_from_slice(&0u64.to_le_bytes());
+        absurd_sets.extend_from_slice(&0u32.to_le_bytes());
+        absurd_sets.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            decode_checkpoint_payload(&absurd_sets),
+            Err(VelmError::UnexpectedEof)
+        );
+
+        let mut absurd_elems = Vec::new();
+        absurd_elems.extend_from_slice(&1u16.to_le_bytes());
+        absurd_elems.extend_from_slice(&[0x01; 32]);
+        absurd_elems.extend_from_slice(&1u32.to_le_bytes());
+        absurd_elems.extend_from_slice(&1u64.to_le_bytes());
+        absurd_elems.extend_from_slice(&0u32.to_le_bytes());
+        absurd_elems.extend_from_slice(&1u32.to_le_bytes());
+        absurd_elems.extend_from_slice(&[0x01, 0x00, b's']);
+        absurd_elems.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            decode_checkpoint_payload(&absurd_elems),
+            Err(VelmError::UnexpectedEof)
+        );
     }
 }

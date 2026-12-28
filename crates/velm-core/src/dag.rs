@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    ActorId, ChangeNode, DiffEntry, LamportClock, NodeHash, Op, SetDiff, Value, VelmError,
-    decode_velm_file, diff_sets, diff_states, encode_velm_file,
+    ActorId, ChangeNode, Checkpoint, DEFAULT_MAX_CHUNK_BYTES, DiffEntry, LamportClock, NodeHash,
+    Op, SetDiff, Value, VelmError, decode_velm_chunks, diff_sets, diff_states, encode_velm_file,
+    encode_velm_file_with_checkpoints,
 };
 
 /// In-memory Merkle DAG document container with deterministic LWW-Register state.
@@ -260,8 +261,10 @@ impl VelmDoc {
     }
 
     /// Decodes a `.velm` byte stream into a validated `VelmDoc`, accepting chunks in any order.
+    ///
+    /// Any embedded `CHECKPOINT` chunks are semantically verified against the reconstructed DAG.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, VelmError> {
-        let nodes = decode_velm_file(bytes)?;
+        let (_header, nodes, checkpoints) = decode_velm_chunks(bytes, DEFAULT_MAX_CHUNK_BYTES)?;
         let mut hashed = Vec::with_capacity(nodes.len());
         for node in nodes {
             let id = node.node_id()?;
@@ -273,7 +276,47 @@ impl VelmDoc {
         for (_, node) in hashed {
             doc.insert_node(node)?;
         }
+
+        for cp in &checkpoints {
+            cp.verify_against_doc(&doc)?;
+        }
+
         Ok(doc)
+    }
+
+    /// Builds a canonical `Checkpoint` snapshot covering this document's current `heads()`.
+    pub fn checkpoint(&self) -> Result<Checkpoint, VelmError> {
+        let heads = self.heads();
+        let node_count = u32::try_from(self.len()).map_err(|_| VelmError::TooManyEntries)?;
+        let max_lamport = self.nodes.values().map(|n| n.lamport).max().unwrap_or(0);
+        let registers = self.materialize();
+        let sets = self.materialize_sets();
+
+        let cp = Checkpoint {
+            heads,
+            node_count,
+            max_lamport,
+            registers,
+            sets,
+        };
+        cp.validate_structure()?;
+        Ok(cp)
+    }
+
+    /// Builds a canonical `Checkpoint` snapshot covering the sub-document at `targets`.
+    pub fn checkpoint_at(&self, targets: &[NodeHash]) -> Result<Checkpoint, VelmError> {
+        self.subdoc_at(targets)?.checkpoint()
+    }
+
+    /// Serializes the document in deterministic topological order with a fresh `CHECKPOINT` chunk.
+    pub fn to_bytes_with_checkpoint(&self) -> Result<Vec<u8>, VelmError> {
+        let ordered: Vec<ChangeNode> = self
+            .topo_nodes()
+            .into_iter()
+            .map(|(_, node)| node.clone())
+            .collect();
+        let cp = self.checkpoint()?;
+        encode_velm_file_with_checkpoints(&ordered, &[cp])
     }
 
     /// Returns the transitive ancestor closure (including `targets`) of all target nodes.
@@ -1308,5 +1351,89 @@ mod tests {
                 ab_c.materialize_sets()
             );
         }
+    }
+
+    #[test]
+    fn checkpoint_apis_round_trip_and_from_bytes_rejects_tampered_checkpoint() {
+        let empty = VelmDoc::new();
+        let empty_cp = empty.checkpoint().unwrap();
+        assert_eq!(empty_cp.heads, vec![]);
+        assert_eq!(empty_cp.node_count, 0);
+        assert_eq!(empty_cp.max_lamport, 0);
+        assert!(empty_cp.registers.is_empty());
+        assert!(empty_cp.sets.is_empty());
+        let empty_bytes = empty.to_bytes_with_checkpoint().unwrap();
+        assert_eq!(VelmDoc::from_bytes(&empty_bytes).unwrap(), empty);
+
+        let mut base = VelmDoc::new();
+        let root = base
+            .commit_ops(
+                actor(0x01),
+                vec![
+                    set_op("title", Value::Utf8String("v1".to_owned())),
+                    sadd("tags", Value::Utf8String("rust".to_owned())),
+                ],
+            )
+            .unwrap();
+        let mut a = base.clone();
+        let mut b = base;
+        let ha = a
+            .commit_ops(
+                actor(0x0A),
+                vec![set_op("title", Value::Utf8String("alice".to_owned()))],
+            )
+            .unwrap();
+        let hb = b
+            .commit_ops(
+                actor(0x0B),
+                vec![sadd("tags", Value::Utf8String("crdt".to_owned()))],
+            )
+            .unwrap();
+
+        let merged = a.merge(&b).unwrap();
+        let cp = merged.checkpoint().unwrap();
+        assert_eq!(cp.heads, merged.heads());
+        assert_eq!(cp.node_count, 3);
+        assert_eq!(cp.max_lamport, 2);
+        assert_eq!(
+            cp.registers.get("title"),
+            Some(&Value::Utf8String("alice".to_owned()))
+        );
+        assert_eq!(
+            cp.sets.get("tags"),
+            Some(&BTreeSet::from([
+                Value::Utf8String("crdt".to_owned()),
+                Value::Utf8String("rust".to_owned()),
+            ]))
+        );
+        cp.verify_against_doc(&merged).unwrap();
+
+        // checkpoint_at normalizes non-minimal targets [root, ha] to minimal head [ha].
+        let cp_at_a = merged.checkpoint_at(&[root, ha]).unwrap();
+        assert_eq!(cp_at_a.heads, vec![ha]);
+        assert_eq!(cp_at_a.node_count, 2);
+        assert_eq!(cp_at_a.sets.get("tags").map(BTreeSet::len), Some(1));
+        cp_at_a.verify_against_doc(&merged).unwrap();
+
+        let bytes = merged.to_bytes_with_checkpoint().unwrap();
+        assert_eq!(VelmDoc::from_bytes(&bytes).unwrap(), merged);
+
+        // Tampered checkpoint with valid CRC must be rejected by VelmDoc::from_bytes.
+        let mut tampered_cp = cp;
+        tampered_cp
+            .registers
+            .insert("evil".to_owned(), Value::Bool(true));
+        let nodes: Vec<ChangeNode> = merged
+            .topo_nodes()
+            .into_iter()
+            .map(|(_, n)| n.clone())
+            .collect();
+        let tampered_bytes = encode_velm_file_with_checkpoints(&nodes, &[tampered_cp]).unwrap();
+        assert_eq!(
+            VelmDoc::from_bytes(&tampered_bytes),
+            Err(VelmError::CheckpointMismatch("registers"))
+        );
+
+        let _ = hb;
     }
 }
