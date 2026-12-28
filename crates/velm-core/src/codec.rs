@@ -204,8 +204,12 @@ fn encode_op(op: &Op, out: &mut Vec<u8>) -> Result<(), VelmError> {
     out.extend_from_slice(&key_len.to_le_bytes());
     out.extend_from_slice(key.as_bytes());
 
-    if let Op::SetRegister { value, .. } = op {
-        encode_value(value, out)?;
+    match op {
+        Op::SetRegister { value, .. } => encode_value(value, out)?,
+        Op::OrSetAdd { element, .. } | Op::OrSetRemove { element, .. } => {
+            encode_value(element, out)?;
+        }
+        Op::DeleteRegister { .. } => {}
     }
 
     Ok(())
@@ -289,6 +293,16 @@ fn decode_op(cursor: &mut Cursor<'_>) -> Result<Op, VelmError> {
         0x02 => {
             let key = decode_key(cursor)?;
             Ok(Op::DeleteRegister { key })
+        }
+        0x03 => {
+            let key = decode_key(cursor)?;
+            let element = decode_value(cursor)?;
+            Ok(Op::OrSetAdd { key, element })
+        }
+        0x04 => {
+            let key = decode_key(cursor)?;
+            let element = decode_value(cursor)?;
+            Ok(Op::OrSetRemove { key, element })
         }
         other => Err(VelmError::UnknownOpcode(other)),
     }
@@ -740,5 +754,101 @@ mod tests {
             decode_velm_file(&with_checkpoint),
             Err(VelmError::UnsupportedChunkType(0x02))
         );
+    }
+
+    #[test]
+    fn node_body_round_trip_and_malformed_or_set_ops() {
+        let mixed = ChangeNode {
+            actor_id: ActorId::new([0x22; 16]),
+            lamport: 7,
+            parents: vec![NodeHash::new([0x01; 32])],
+            ops: vec![
+                Op::SetRegister {
+                    key: "tags".to_owned(),
+                    value: Value::Utf8String("register-namespace".to_owned()),
+                },
+                Op::OrSetAdd {
+                    key: "tags".to_owned(),
+                    element: Value::Null,
+                },
+                Op::OrSetAdd {
+                    key: "tags".to_owned(),
+                    element: Value::Bool(true),
+                },
+                Op::OrSetAdd {
+                    key: "tags".to_owned(),
+                    element: Value::I64(-99),
+                },
+                Op::OrSetAdd {
+                    key: "tags".to_owned(),
+                    element: Value::Bytes(vec![0xca, 0xfe]),
+                },
+                Op::OrSetAdd {
+                    key: "tags".to_owned(),
+                    element: Value::Utf8String("local-first".to_owned()),
+                },
+                Op::OrSetRemove {
+                    key: "tags".to_owned(),
+                    element: Value::Bool(false),
+                },
+                Op::OrSetRemove {
+                    key: "tags".to_owned(),
+                    element: Value::Null,
+                },
+                Op::OrSetRemove {
+                    key: "tags".to_owned(),
+                    element: Value::I64(123),
+                },
+                Op::OrSetRemove {
+                    key: "tags".to_owned(),
+                    element: Value::Bytes(vec![0x01]),
+                },
+                Op::OrSetRemove {
+                    key: "tags".to_owned(),
+                    element: Value::Utf8String("obsolete".to_owned()),
+                },
+                Op::DeleteRegister {
+                    key: "old".to_owned(),
+                },
+            ],
+        };
+
+        let encoded = encode_node_body(&mixed).unwrap();
+        let decoded = decode_node_body(&encoded).unwrap();
+        assert_eq!(decoded, mixed);
+
+        // Malformed OR-Set ops: invalid bool byte, unknown value tag, invalid UTF-8 element.
+        let base_prefix = |op_count: u32| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&[0x11; 16]);
+            buf.extend_from_slice(&1u64.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&op_count.to_le_bytes());
+            buf
+        };
+
+        let mut bad_add_bool = base_prefix(1);
+        bad_add_bool.extend_from_slice(&[0x03, 0x01, 0x00, b's', 0x01, 0x02]);
+        assert_eq!(
+            decode_node_body(&bad_add_bool),
+            Err(VelmError::InvalidBoolByte(0x02))
+        );
+
+        let mut bad_rem_tag = base_prefix(1);
+        bad_rem_tag.extend_from_slice(&[0x04, 0x01, 0x00, b's', 0x09]);
+        assert_eq!(
+            decode_node_body(&bad_rem_tag),
+            Err(VelmError::UnknownValueTag(0x09))
+        );
+
+        let mut bad_rem_utf8 = base_prefix(1);
+        bad_rem_utf8.extend_from_slice(&[
+            0x04, 0x01, 0x00, b's', 0x04, 0x02, 0x00, 0x00, 0x00, 0xFF, 0xFE,
+        ]);
+        assert_eq!(decode_node_body(&bad_rem_utf8), Err(VelmError::InvalidUtf8));
+
+        let mut empty_key_add = base_prefix(1);
+        empty_key_add.extend_from_slice(&[0x03, 0x00, 0x00, 0x00]);
+        assert_eq!(decode_node_body(&empty_key_add), Err(VelmError::EmptyKey));
     }
 }

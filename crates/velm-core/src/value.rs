@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 use crate::VelmError;
 
 /// Scalar register value types defined in Section 6 of `spec/v0.1-format.md`.
@@ -40,6 +42,29 @@ impl Value {
     }
 }
 
+impl Ord for Value {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let tag_ord = self.tag().cmp(&other.tag());
+        if tag_ord != Ordering::Equal {
+            return tag_ord;
+        }
+        match (self, other) {
+            (Self::Null, Self::Null) => Ordering::Equal,
+            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
+            (Self::I64(a), Self::I64(b)) => a.cmp(b),
+            (Self::Bytes(a), Self::Bytes(b)) => a.cmp(b),
+            (Self::Utf8String(a), Self::Utf8String(b)) => a.as_bytes().cmp(b.as_bytes()),
+            _ => tag_ord,
+        }
+    }
+}
+
+impl PartialOrd for Value {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -60,5 +85,35 @@ mod tests {
         assert_eq!(Value::I64(i64::MIN).validate(), Ok(()));
         assert_eq!(Value::Bytes(vec![]).validate(), Ok(()));
         assert_eq!(Value::Utf8String(String::new()).validate(), Ok(()));
+    }
+
+    #[test]
+    fn value_total_ordering_matches_spec() {
+        let ordered = vec![
+            Value::Null,
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::I64(i64::MIN),
+            Value::I64(-1),
+            Value::I64(0),
+            Value::I64(1),
+            Value::I64(i64::MAX),
+            Value::Bytes(vec![]),
+            Value::Bytes(vec![0x00]),
+            Value::Bytes(vec![0x00, 0x01]),
+            Value::Bytes(vec![0xff]),
+            Value::Utf8String(String::new()),
+            Value::Utf8String("a".to_owned()),
+            Value::Utf8String("b".to_owned()),
+            Value::Utf8String("é".to_owned()),
+        ];
+
+        for (i, left) in ordered.iter().enumerate() {
+            assert_eq!(left.cmp(left), Ordering::Equal);
+            for (j, right) in ordered.iter().enumerate() {
+                assert_eq!(left.cmp(right), i.cmp(&j), "failed for {left:?} vs {right:?}");
+                assert_eq!(left.partial_cmp(right), Some(i.cmp(&j)));
+            }
+        }
     }
 }

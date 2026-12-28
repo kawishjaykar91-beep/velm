@@ -5,6 +5,8 @@ use crate::{Value, VelmError};
 pub enum Op {
     SetRegister { key: String, value: Value },
     DeleteRegister { key: String },
+    OrSetAdd { key: String, element: Value },
+    OrSetRemove { key: String, element: Value },
 }
 
 impl Op {
@@ -12,12 +14,17 @@ impl Op {
         match self {
             Self::SetRegister { .. } => 0x01,
             Self::DeleteRegister { .. } => 0x02,
+            Self::OrSetAdd { .. } => 0x03,
+            Self::OrSetRemove { .. } => 0x04,
         }
     }
 
     pub fn key(&self) -> &str {
         match self {
-            Self::SetRegister { key, .. } | Self::DeleteRegister { key } => key,
+            Self::SetRegister { key, .. }
+            | Self::DeleteRegister { key }
+            | Self::OrSetAdd { key, .. }
+            | Self::OrSetRemove { key, .. } => key,
         }
     }
 
@@ -29,8 +36,12 @@ impl Op {
         if u16::try_from(key.len()).is_err() {
             return Err(VelmError::KeyTooLong);
         }
-        if let Self::SetRegister { value, .. } = self {
-            value.validate()?;
+        match self {
+            Self::SetRegister { value, .. } => value.validate()?,
+            Self::OrSetAdd { element, .. } | Self::OrSetRemove { element, .. } => {
+                element.validate()?;
+            }
+            Self::DeleteRegister { .. } => {}
         }
         Ok(())
     }
@@ -57,6 +68,21 @@ mod tests {
         assert_eq!(del_op.opcode(), 0x02);
         assert_eq!(del_op.key(), "title");
         assert_eq!(del_op.validate(), Ok(()));
+
+        let add_op = Op::OrSetAdd {
+            key: "tags".to_string(),
+            element: Value::Utf8String("rust".to_string()),
+        };
+        let rem_op = Op::OrSetRemove {
+            key: "tags".to_string(),
+            element: Value::Utf8String("rust".to_string()),
+        };
+        assert_eq!(add_op.opcode(), 0x03);
+        assert_eq!(add_op.key(), "tags");
+        assert_eq!(add_op.validate(), Ok(()));
+        assert_eq!(rem_op.opcode(), 0x04);
+        assert_eq!(rem_op.key(), "tags");
+        assert_eq!(rem_op.validate(), Ok(()));
     }
 
     #[test]
@@ -85,5 +111,29 @@ mod tests {
             key: "é".repeat(u16::MAX as usize / 2 + 1),
         };
         assert_eq!(multibyte_too_long.validate(), Err(VelmError::KeyTooLong));
+
+        let empty_add = Op::OrSetAdd {
+            key: String::new(),
+            element: Value::I64(1),
+        };
+        assert_eq!(empty_add.validate(), Err(VelmError::EmptyKey));
+
+        let empty_rem = Op::OrSetRemove {
+            key: String::new(),
+            element: Value::Null,
+        };
+        assert_eq!(empty_rem.validate(), Err(VelmError::EmptyKey));
+
+        let long_add = Op::OrSetAdd {
+            key: "k".repeat(u16::MAX as usize + 1),
+            element: Value::Bool(false),
+        };
+        assert_eq!(long_add.validate(), Err(VelmError::KeyTooLong));
+
+        let long_rem = Op::OrSetRemove {
+            key: "k".repeat(u16::MAX as usize + 1),
+            element: Value::Bytes(vec![1]),
+        };
+        assert_eq!(long_rem.validate(), Err(VelmError::KeyTooLong));
     }
 }

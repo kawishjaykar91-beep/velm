@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    ActorId, ChangeNode, DiffEntry, LamportClock, NodeHash, Op, Value, VelmError, decode_velm_file,
-    diff_states, encode_velm_file,
+    ActorId, ChangeNode, DiffEntry, LamportClock, NodeHash, Op, SetDiff, Value, VelmError,
+    decode_velm_file, diff_sets, diff_states, encode_velm_file,
 };
 
 /// In-memory Merkle DAG document container with deterministic LWW-Register state.
@@ -140,6 +140,7 @@ impl VelmDoc {
                 let candidate = match op {
                     Op::SetRegister { value, .. } => Some(value),
                     Op::DeleteRegister { .. } => None,
+                    Op::OrSetAdd { .. } | Op::OrSetRemove { .. } => continue,
                 };
                 let key = op.key();
 
@@ -160,6 +161,92 @@ impl VelmDoc {
             .into_iter()
             .filter_map(|(key, (_, value))| value.map(|v| (key.to_owned(), v.clone())))
             .collect()
+    }
+
+    /// Evaluates Causal Add-Wins Observed-Remove Set (OR-Set) state across the DAG.
+    ///
+    /// Register and OR-Set namespaces are independent. Keys with no surviving elements
+    /// are omitted from the returned map.
+    pub fn materialize_sets(&self) -> BTreeMap<String, BTreeSet<Value>> {
+        let mut adds: BTreeMap<(&str, &Value), Vec<(NodeHash, usize)>> = BTreeMap::new();
+        let mut removes: BTreeMap<(&str, &Value), Vec<(NodeHash, usize)>> = BTreeMap::new();
+
+        for (node_id, node) in &self.nodes {
+            for (idx, op) in node.ops.iter().enumerate() {
+                match op {
+                    Op::OrSetAdd { key, element } => {
+                        adds.entry((key.as_str(), element))
+                            .or_default()
+                            .push((*node_id, idx));
+                    }
+                    Op::OrSetRemove { key, element } => {
+                        removes
+                            .entry((key.as_str(), element))
+                            .or_default()
+                            .push((*node_id, idx));
+                    }
+                    Op::SetRegister { .. } | Op::DeleteRegister { .. } => {}
+                }
+            }
+        }
+
+        let mut ancestor_cache: BTreeMap<NodeHash, BTreeSet<NodeHash>> = BTreeMap::new();
+        for rem_tags in removes.values() {
+            for &(rem_node, _) in rem_tags {
+                ancestor_cache
+                    .entry(rem_node)
+                    .or_insert_with(|| self.strict_ancestors_of(rem_node));
+            }
+        }
+
+        let mut result: BTreeMap<String, BTreeSet<Value>> = BTreeMap::new();
+        for ((key, element), add_tags) in adds {
+            let survives = match removes.get(&(key, element)) {
+                None => true,
+                Some(rem_tags) => add_tags.iter().any(|&(add_node, add_idx)| {
+                    !rem_tags.iter().any(|&(rem_node, rem_idx)| {
+                        (add_node == rem_node && add_idx < rem_idx)
+                            || ancestor_cache
+                                .get(&rem_node)
+                                .is_some_and(|anc| anc.contains(&add_node))
+                    })
+                }),
+            };
+
+            if survives {
+                result
+                    .entry(key.to_owned())
+                    .or_default()
+                    .insert(element.clone());
+            }
+        }
+
+        result
+    }
+
+    fn strict_ancestors_of(&self, node_id: NodeHash) -> BTreeSet<NodeHash> {
+        let mut visited = BTreeSet::new();
+        let mut stack = Vec::new();
+
+        if let Some(node) = self.nodes.get(&node_id) {
+            for parent in &node.parents {
+                if visited.insert(*parent) {
+                    stack.push(*parent);
+                }
+            }
+        }
+
+        while let Some(id) = stack.pop() {
+            if let Some(node) = self.nodes.get(&id) {
+                for parent in &node.parents {
+                    if visited.insert(*parent) {
+                        stack.push(*parent);
+                    }
+                }
+            }
+        }
+
+        visited
     }
 
     /// Serializes the document in deterministic topological order as a `.velm` byte stream.
@@ -248,6 +335,31 @@ impl VelmDoc {
     /// Computes the materialized state diff from `self` to `other`.
     pub fn diff_with(&self, other: &Self) -> BTreeMap<String, DiffEntry> {
         diff_states(&self.materialize(), &other.materialize())
+    }
+
+    /// Materializes Causal OR-Set state visible at `target`.
+    pub fn materialize_sets_at(
+        &self,
+        target: NodeHash,
+    ) -> Result<BTreeMap<String, BTreeSet<Value>>, VelmError> {
+        Ok(self.subdoc_at(&[target])?.materialize_sets())
+    }
+
+    /// Computes the OR-Set diff between `from` and `to` within this DAG.
+    pub fn diff_sets_nodes(
+        &self,
+        from: NodeHash,
+        to: NodeHash,
+    ) -> Result<BTreeMap<String, SetDiff>, VelmError> {
+        Ok(diff_sets(
+            &self.materialize_sets_at(from)?,
+            &self.materialize_sets_at(to)?,
+        ))
+    }
+
+    /// Computes the materialized OR-Set diff from `self` to `other`.
+    pub fn diff_sets_with(&self, other: &Self) -> BTreeMap<String, SetDiff> {
+        diff_sets(&self.materialize_sets(), &other.materialize_sets())
     }
 
     /// Resolves a case-insensitive hex prefix (1..=64 ASCII hex chars) to a unique `NodeHash`.
@@ -869,5 +981,332 @@ mod tests {
             doc.resolve_prefix(&too_long),
             Err(VelmError::InvalidNodePrefix(too_long))
         );
+    }
+
+    fn sadd(key: &str, element: Value) -> Op {
+        Op::OrSetAdd {
+            key: key.to_owned(),
+            element,
+        }
+    }
+
+    fn srem(key: &str, element: Value) -> Op {
+        Op::OrSetRemove {
+            key: key.to_owned(),
+            element,
+        }
+    }
+
+    #[test]
+    fn or_set_basic_namespace_independence_and_empty_omission() {
+        let mut doc = VelmDoc::new();
+        let a = actor(0x01);
+
+        doc.commit_ops(
+            a,
+            vec![
+                set_op("tags", Value::Utf8String("register-value".to_owned())),
+                sadd("tags", Value::Utf8String("alpha".to_owned())),
+                sadd("tags", Value::I64(7)),
+                sadd("temp", Value::Bool(true)),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(
+            doc.materialize().get("tags"),
+            Some(&Value::Utf8String("register-value".to_owned()))
+        );
+        let sets = doc.materialize_sets();
+        assert_eq!(
+            sets.get("tags"),
+            Some(&BTreeSet::from([
+                Value::I64(7),
+                Value::Utf8String("alpha".to_owned()),
+            ]))
+        );
+        assert_eq!(sets.get("temp"), Some(&BTreeSet::from([Value::Bool(true)])));
+
+        // Removing the sole element omits the empty set while leaving the register intact.
+        doc.commit_ops(a, vec![srem("temp", Value::Bool(true))])
+            .unwrap();
+        let sets_after = doc.materialize_sets();
+        assert!(!sets_after.contains_key("temp"));
+        assert!(sets_after.contains_key("tags"));
+        assert_eq!(
+            doc.materialize().get("tags"),
+            Some(&Value::Utf8String("register-value".to_owned()))
+        );
+    }
+
+    #[test]
+    fn or_set_add_wins_concurrency_and_subsequent_remove() {
+        let mut base = VelmDoc::new();
+        base.commit_ops(
+            actor(0x01),
+            vec![sadd("tags", Value::Utf8String("x".to_owned()))],
+        )
+        .unwrap();
+
+        let mut replica_a = base.clone();
+        let mut replica_b = base;
+
+        // Actor A removes observed "x"; Actor B concurrently adds "x".
+        replica_a
+            .commit_ops(
+                actor(0x0A),
+                vec![srem("tags", Value::Utf8String("x".to_owned()))],
+            )
+            .unwrap();
+        replica_b
+            .commit_ops(
+                actor(0x0B),
+                vec![sadd("tags", Value::Utf8String("x".to_owned()))],
+            )
+            .unwrap();
+
+        let mut merged = replica_a.merge(&replica_b).unwrap();
+        assert_eq!(
+            merged.materialize_sets().get("tags"),
+            Some(&BTreeSet::from([Value::Utf8String("x".to_owned())]))
+        );
+
+        // Removing after merging observes both branches' adds, so "x" is now removed.
+        merged
+            .commit_ops(
+                actor(0x0A),
+                vec![srem("tags", Value::Utf8String("x".to_owned()))],
+            )
+            .unwrap();
+        assert!(!merged.materialize_sets().contains_key("tags"));
+    }
+
+    #[test]
+    fn or_set_concurrent_removes_of_observed_adds_both_take_effect() {
+        let mut base = VelmDoc::new();
+        base.commit_ops(
+            actor(0x01),
+            vec![
+                sadd("items", Value::Utf8String("a".to_owned())),
+                sadd("items", Value::Utf8String("b".to_owned())),
+            ],
+        )
+        .unwrap();
+
+        let mut replica_a = base.clone();
+        let mut replica_b = base;
+
+        replica_a
+            .commit_ops(
+                actor(0x0A),
+                vec![srem("items", Value::Utf8String("a".to_owned()))],
+            )
+            .unwrap();
+        replica_b
+            .commit_ops(
+                actor(0x0B),
+                vec![srem("items", Value::Utf8String("b".to_owned()))],
+            )
+            .unwrap();
+
+        let merged = replica_a.merge(&replica_b).unwrap();
+        assert!(merged.materialize_sets().is_empty());
+    }
+
+    #[test]
+    fn or_set_readd_causal_and_intra_node_ordering() {
+        let a = actor(0x01);
+
+        // Causal: add -> remove -> add.
+        let mut causal = VelmDoc::new();
+        let h1 = causal
+            .commit_ops(a, vec![sadd("s", Value::I64(1))])
+            .unwrap();
+        let h2 = causal
+            .commit_ops(a, vec![srem("s", Value::I64(1))])
+            .unwrap();
+        let h3 = causal
+            .commit_ops(a, vec![sadd("s", Value::I64(1))])
+            .unwrap();
+        assert_eq!(
+            causal.materialize_sets_at(h1).unwrap().get("s"),
+            Some(&BTreeSet::from([Value::I64(1)]))
+        );
+        assert!(causal.materialize_sets_at(h2).unwrap().is_empty());
+        assert_eq!(
+            causal.materialize_sets_at(h3).unwrap().get("s"),
+            Some(&BTreeSet::from([Value::I64(1)]))
+        );
+
+        // Intra-node: [add, remove] -> absent.
+        let mut add_rem = VelmDoc::new();
+        add_rem
+            .commit_ops(a, vec![sadd("s", Value::I64(1)), srem("s", Value::I64(1))])
+            .unwrap();
+        assert!(add_rem.materialize_sets().is_empty());
+
+        // Intra-node: [remove, add] -> present (remove does not observe later index).
+        let mut rem_add = VelmDoc::new();
+        rem_add
+            .commit_ops(a, vec![srem("s", Value::I64(1)), sadd("s", Value::I64(1))])
+            .unwrap();
+        assert_eq!(
+            rem_add.materialize_sets().get("s"),
+            Some(&BTreeSet::from([Value::I64(1)]))
+        );
+
+        // Intra-node: [add, remove, add] -> present (second add survives).
+        let mut add_rem_add = VelmDoc::new();
+        add_rem_add
+            .commit_ops(
+                a,
+                vec![
+                    sadd("s", Value::I64(1)),
+                    srem("s", Value::I64(1)),
+                    sadd("s", Value::I64(1)),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            add_rem_add.materialize_sets().get("s"),
+            Some(&BTreeSet::from([Value::I64(1)]))
+        );
+    }
+
+    #[test]
+    fn or_set_time_travel_and_diffing() {
+        let mut base = VelmDoc::new();
+        let h1 = base
+            .commit_ops(
+                actor(0x01),
+                vec![
+                    sadd("tags", Value::Utf8String("alpha".to_owned())),
+                    sadd("tags", Value::Utf8String("beta".to_owned())),
+                    sadd("keep", Value::I64(1)),
+                ],
+            )
+            .unwrap();
+        let h2 = base
+            .commit_ops(
+                actor(0x01),
+                vec![
+                    srem("tags", Value::Utf8String("beta".to_owned())),
+                    sadd("tags", Value::Utf8String("gamma".to_owned())),
+                ],
+            )
+            .unwrap();
+
+        let diff = base.diff_sets_nodes(h1, h2).unwrap();
+        assert_eq!(diff.len(), 1);
+        assert!(!diff.contains_key("keep"));
+        assert_eq!(
+            diff.get("tags"),
+            Some(&SetDiff {
+                added: BTreeSet::from([Value::Utf8String("gamma".to_owned())]),
+                removed: BTreeSet::from([Value::Utf8String("beta".to_owned())]),
+            })
+        );
+        assert!(base.diff_sets_nodes(h2, h2).unwrap().is_empty());
+
+        let mut branch_a = base.clone();
+        let mut branch_b = base;
+        branch_a
+            .commit_ops(actor(0x0A), vec![sadd("tags", Value::I64(10))])
+            .unwrap();
+        branch_b
+            .commit_ops(actor(0x0B), vec![sadd("tags", Value::I64(20))])
+            .unwrap();
+
+        let cross = branch_a.diff_sets_with(&branch_b);
+        assert_eq!(
+            cross.get("tags"),
+            Some(&SetDiff {
+                added: BTreeSet::from([Value::I64(20)]),
+                removed: BTreeSet::from([Value::I64(10)]),
+            })
+        );
+    }
+
+    #[test]
+    fn randomized_property_tests_cover_registers_and_or_sets() {
+        let mut rng = XorShift64::new(0x0A5E_7500_2026_024B);
+        let keys = ["alpha", "beta", "gamma"];
+        let elems = [
+            Value::Null,
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::I64(-5),
+            Value::I64(7),
+            Value::Utf8String("tag-a".to_owned()),
+            Value::Utf8String("tag-b".to_owned()),
+        ];
+        let actors = [actor(0x01), actor(0x02), actor(0x03)];
+
+        for trial in 0..64u64 {
+            let mut base = VelmDoc::new();
+            let g_actor = actors[rng.next_usize(actors.len())];
+            base.commit_ops(
+                g_actor,
+                vec![
+                    set_op("alpha", Value::I64(trial as i64)),
+                    sadd("alpha", Value::Utf8String("tag-a".to_owned())),
+                ],
+            )
+            .unwrap();
+
+            let mut replicas = [base.clone(), base.clone(), base];
+            let steps = 5 + rng.next_usize(10);
+
+            for _ in 0..steps {
+                let r = rng.next_usize(3);
+                let act = actors[rng.next_usize(actors.len())];
+                let op_count = rng.next_usize(4);
+                let mut ops = Vec::with_capacity(op_count);
+                for _ in 0..op_count {
+                    let key = keys[rng.next_usize(keys.len())];
+                    let elem = elems[rng.next_usize(elems.len())].clone();
+                    match rng.next_usize(4) {
+                        0 => ops.push(set_op(key, elem)),
+                        1 => ops.push(del_op(key)),
+                        2 => ops.push(sadd(key, elem)),
+                        _ => ops.push(srem(key, elem)),
+                    }
+                }
+                replicas[r].commit_ops(act, ops).unwrap();
+
+                if rng.next_usize(4) == 0 {
+                    let src = rng.next_usize(3);
+                    let dst = rng.next_usize(3);
+                    if src != dst {
+                        let merged = replicas[dst].merge(&replicas[src]).unwrap();
+                        replicas[dst] = merged;
+                    }
+                }
+            }
+
+            let [a, b, c] = &replicas;
+
+            let ab = a.merge(b).unwrap();
+            let ba = b.merge(a).unwrap();
+            assert_eq!(ab, ba, "trial {trial}: not commutative");
+            assert_eq!(ab.materialize(), ba.materialize());
+            assert_eq!(ab.materialize_sets(), ba.materialize_sets());
+            assert_eq!(ab.to_bytes().unwrap(), ba.to_bytes().unwrap());
+
+            let ab_c = ab.merge(c).unwrap();
+            let bc = b.merge(c).unwrap();
+            let a_bc = a.merge(&bc).unwrap();
+            assert_eq!(ab_c, a_bc, "trial {trial}: not associative");
+            assert_eq!(ab_c.materialize(), a_bc.materialize());
+            assert_eq!(ab_c.materialize_sets(), a_bc.materialize_sets());
+            assert_eq!(ab_c.to_bytes().unwrap(), a_bc.to_bytes().unwrap());
+
+            assert_eq!(&a.merge(a).unwrap(), a, "trial {trial}: not idempotent");
+            assert_eq!(a.merge(a).unwrap().materialize_sets(), a.materialize_sets());
+            assert_eq!(
+                ab_c.merge(&ab_c).unwrap().materialize_sets(),
+                ab_c.materialize_sets()
+            );
+        }
     }
 }

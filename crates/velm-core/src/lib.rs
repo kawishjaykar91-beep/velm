@@ -15,7 +15,7 @@ pub use codec::{
     decode_velm_file, encode_chunk, encode_header, encode_node_body, encode_velm_file,
 };
 pub use dag::VelmDoc;
-pub use diff::{DiffEntry, diff_states};
+pub use diff::{DiffEntry, SetDiff, diff_sets, diff_states};
 pub use error::VelmError;
 pub use node::ChangeNode;
 pub use op::Op;

@@ -355,6 +355,12 @@ fn cmd_history(args: &[String]) -> Result<(), String> {
                     Op::DeleteRegister { key } => {
                         println!("  DEL {key}");
                     }
+                    Op::OrSetAdd { key, element } => {
+                        println!("  SADD {key} += {}", format_value(element));
+                    }
+                    Op::OrSetRemove { key, element } => {
+                        println!("  SREM {key} -= {}", format_value(element));
+                    }
                 }
             }
         }
