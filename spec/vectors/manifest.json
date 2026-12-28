@@ -1,0 +1,409 @@
+{
+  "format_version": 1,
+  "spec": "v0.1-alpha",
+  "valid": [
+    {
+      "file": "valid/01_empty.velm",
+      "description": "Empty document with valid 16-byte v0.1 header and zero chunks",
+      "sha256": "780cc4321111770a53f81611b59c86d8196cdf5cf8a36bd3cac743d099b341e5",
+      "byte_len": 16,
+      "chunk_count": 0,
+      "unique_node_count": 0,
+      "duplicate_node_count": 0,
+      "total_ops": 0,
+      "max_lamport": 0,
+      "checkpoint_count": 0,
+      "roots": [],
+      "heads": [],
+      "latest_checkpoint_heads": null,
+      "registers": {},
+      "sets": {}
+    },
+    {
+      "file": "valid/02_empty_with_checkpoint.velm",
+      "description": "Empty document with one canonical empty CHECKPOINT (heads = [])",
+      "sha256": "aea4a6221731f32c830bca78c9bc3c43e05912c3222a7cb398961637465e71e6",
+      "byte_len": 47,
+      "chunk_count": 1,
+      "unique_node_count": 0,
+      "duplicate_node_count": 0,
+      "total_ops": 0,
+      "max_lamport": 0,
+      "checkpoint_count": 1,
+      "roots": [],
+      "heads": [],
+      "latest_checkpoint_heads": [],
+      "registers": {},
+      "sets": {}
+    },
+    {
+      "file": "valid/03_all_value_types.velm",
+      "description": "All 5 Value variants including i64 extremes, raw bytes, multibyte UTF-8, and --flag strings",
+      "sha256": "87b01dd0123b33ae45941f0241f1b75e1af9b089ac0ac70adf89d2d6417ea709",
+      "byte_len": 290,
+      "chunk_count": 1,
+      "unique_node_count": 1,
+      "duplicate_node_count": 0,
+      "total_ops": 11,
+      "max_lamport": 1,
+      "checkpoint_count": 0,
+      "roots": ["6a837ac449ade7c23d939cf426f2b06c8c79e4fd2c71f354be1be23d93a15030"],
+      "heads": ["6a837ac449ade7c23d939cf426f2b06c8c79e4fd2c71f354be1be23d93a15030"],
+      "latest_checkpoint_heads": null,
+      "registers": {
+        "--flag-key": {"type": "string", "value": "--flag-value"},
+        "bool_false": {"type": "bool", "value": false},
+        "bool_true": {"type": "bool", "value": true},
+        "bytes_empty": {"type": "bytes", "hex": ""},
+        "bytes_raw": {"type": "bytes", "hex": "0001feff"},
+        "i64_max": {"type": "i64", "value": "9223372036854775807"},
+        "i64_min": {"type": "i64", "value": "-9223372036854775808"},
+        "i64_zero": {"type": "i64", "value": "0"},
+        "null_val": {"type": "null"},
+        "str_empty": {"type": "string", "value": ""},
+        "str_unicode": {"type": "string", "value": "héllo 🌍 नमस्ते"}
+      },
+      "sets": {}
+    },
+    {
+      "file": "valid/04_lww_tiebreaks_and_tombstones.velm",
+      "description": "All 4 LWW tie-break levels, tombstones, resurrection, and concurrent set vs delete",
+      "sha256": "683d59d0ee84868d17dfff34d7e9306d83eb7b0b9fc1d4fce28d9fcb1962baaa",
+      "byte_len": 931,
+      "chunk_count": 11,
+      "unique_node_count": 11,
+      "duplicate_node_count": 0,
+      "total_ops": 16,
+      "max_lamport": 5,
+      "checkpoint_count": 0,
+      "roots": ["3112f281d29abc22c4c75d88700a3e58984b1817ad7aed7bf8eaad1736935577", "37926176e5320848b4da4ecdd88aeff1b8e8ecb876478a08eb1d09449d358f6e", "3b96f107045a38a8e9179dccf6a671577bfce66f98c966bc512401fea3091610", "6ee194195d1b66ddad43ec00f5d428cc16ec60f5dde4516fb5bd5c4b3848d635", "8a5b89f0148fae54b8e17d301e8b23f29aa07acdd3cbc9a0cf378905ead31f60", "c4086f6b0022b977cde4a1118204b6920f5ffab11eae954fe86d03c163c861b9"],
+      "heads": ["3112f281d29abc22c4c75d88700a3e58984b1817ad7aed7bf8eaad1736935577", "37926176e5320848b4da4ecdd88aeff1b8e8ecb876478a08eb1d09449d358f6e", "3b96f107045a38a8e9179dccf6a671577bfce66f98c966bc512401fea3091610", "4a48e40861a9bbb12e1d8a58788fa1fe6e5242f1949e69e3ee847283f4d77a54", "676c13a7a9ff5ee4215a343f658bb46144aac5d341e2a25e0ce6dc902138b9fc", "6822e2cb99ffe57311a9ebc8e3270a0120b96b92eee45e60b68bbb8f5a187edc", "8a5b89f0148fae54b8e17d301e8b23f29aa07acdd3cbc9a0cf378905ead31f60", "a2f0c4e81ab7dc1be0855a5d9c9f87c4f38af662aef36ad9d27a7b0b75d9513a"],
+      "latest_checkpoint_heads": null,
+      "registers": {
+        "resurrected": {"type": "i64", "value": "99"},
+        "tie_actor": {"type": "string", "value": "high"},
+        "tie_lamport": {"type": "i64", "value": "2"},
+        "tie_node": {"type": "i64", "value": "200"},
+        "tie_op": {"type": "i64", "value": "2"}
+      },
+      "sets": {}
+    },
+    {
+      "file": "valid/05_or_set_add_wins_and_readd.velm",
+      "description": "OR-Set namespace independence, all 5 Value types, add-wins concurrency, descendant remove, and causal/intra-node re-adds",
+      "sha256": "61fd7c6f9b52f07d327826d926af096da82db342901a370d506f184f0a4c2269",
+      "byte_len": 846,
+      "chunk_count": 4,
+      "unique_node_count": 4,
+      "duplicate_node_count": 0,
+      "total_ops": 28,
+      "max_lamport": 3,
+      "checkpoint_count": 0,
+      "roots": ["f676fec321e57d112e35530cba27fbe531c7b6f4e0a80f6a2ec4fdad9d415b93"],
+      "heads": ["eeb584d6c34d24ad1f566a73f7ef83e0463aa26127f65a73f89aaac66687090b"],
+      "latest_checkpoint_heads": null,
+      "registers": {
+        "tags": {"type": "string", "value": "register-side"}
+      },
+      "sets": {
+        "all_types": [{"type": "null"}, {"type": "bool", "value": true}, {"type": "i64", "value": "-10"}, {"type": "bytes", "hex": "0102"}, {"type": "string", "value": "zeta"}],
+        "intra": [{"type": "string", "value": "add_rem_add"}, {"type": "string", "value": "rem_add"}],
+        "readd": [{"type": "i64", "value": "1"}],
+        "tags": [{"type": "string", "value": "beta"}, {"type": "string", "value": "shared"}]
+      }
+    },
+    {
+      "file": "valid/06_fork_merge_and_checkpoint.velm",
+      "description": "Multi-actor fork and 2-parent empty merge commit with fresh CHECKPOINT chunk",
+      "sha256": "f6423cec76eb35e9965b4d57dc86498037f7b03e9e9a371fdf9bbe7ba6268929",
+      "byte_len": 515,
+      "chunk_count": 5,
+      "unique_node_count": 4,
+      "duplicate_node_count": 0,
+      "total_ops": 4,
+      "max_lamport": 3,
+      "checkpoint_count": 1,
+      "roots": ["09f456c0e98877a63b5465a5e36c00e088b3d0bbb1c268abd8ab29cf7a45e3e8"],
+      "heads": ["b61bbce0bd12e5bcc6e16c7db3af7697cacb3b017d21868cad852d0b6f4c28db"],
+      "latest_checkpoint_heads": ["b61bbce0bd12e5bcc6e16c7db3af7697cacb3b017d21868cad852d0b6f4c28db"],
+      "registers": {
+        "status": {"type": "string", "value": "review"},
+        "title": {"type": "string", "value": "Living File"}
+      },
+      "sets": {
+        "labels": [{"type": "string", "value": "spec"}, {"type": "string", "value": "v0.1"}]
+      }
+    },
+    {
+      "file": "valid/07_historical_and_empty_checkpoint_in_dag.velm",
+      "description": "Non-empty forked DAG carrying both an empty CHECKPOINT and a historical branch CHECKPOINT",
+      "sha256": "0fed8c79b1d991dc10c66451ac4f80862fbb273eb05de615e0400b47b364b53a",
+      "byte_len": 369,
+      "chunk_count": 5,
+      "unique_node_count": 3,
+      "duplicate_node_count": 0,
+      "total_ops": 3,
+      "max_lamport": 2,
+      "checkpoint_count": 2,
+      "roots": ["b617d27909605df03ae8f659a2b9914f5c4781bc1acab6b6afa3786147bd79ae"],
+      "heads": ["82ea000ca474e0bc9af4928a4d3dea54e25f220de2e5ec7cc792cddaf62d30db", "fc7dc1c57e30d1ebe65dddf1860d549cc1708c0e59f3a2d87b56c7ec8ab219de"],
+      "latest_checkpoint_heads": ["82ea000ca474e0bc9af4928a4d3dea54e25f220de2e5ec7cc792cddaf62d30db"],
+      "registers": {
+        "branch": {"type": "i64", "value": "1"},
+        "root": {"type": "string", "value": "yes"}
+      },
+      "sets": {
+        "items": [{"type": "string", "value": "b"}]
+      }
+    },
+    {
+      "file": "valid/08_multi_root_merge.velm",
+      "description": "Two independent genesis roots merged into one multi-root document",
+      "sha256": "020ae896cc5632534a2804c4768ff2f4afffaebca99ce01b0c15a6a2f220428e",
+      "byte_len": 125,
+      "chunk_count": 2,
+      "unique_node_count": 2,
+      "duplicate_node_count": 0,
+      "total_ops": 2,
+      "max_lamport": 1,
+      "checkpoint_count": 0,
+      "roots": ["3a889bbf6f4a01bcb98e94870f47259c631a641c70016f49e3af782c9bbaffdb", "d45785b6b07fcce971a2902f3cc304b84a43efcc6835826172926ac26933a5cd"],
+      "heads": ["3a889bbf6f4a01bcb98e94870f47259c631a641c70016f49e3af782c9bbaffdb", "d45785b6b07fcce971a2902f3cc304b84a43efcc6835826172926ac26933a5cd"],
+      "latest_checkpoint_heads": null,
+      "registers": {
+        "from_r1": {"type": "bool", "value": true},
+        "from_r2": {"type": "i64", "value": "2"}
+      },
+      "sets": {}
+    },
+    {
+      "file": "valid/09_duplicate_and_out_of_order_chunks.velm",
+      "description": "Valid file with child chunk before parent chunk and one duplicate CHANGE_NODE chunk",
+      "sha256": "0b6453b9fe570f65ecc7f14a20a9c806b6401edd81c580745d4d628d5699043b",
+      "byte_len": 213,
+      "chunk_count": 3,
+      "unique_node_count": 2,
+      "duplicate_node_count": 1,
+      "total_ops": 2,
+      "max_lamport": 2,
+      "checkpoint_count": 0,
+      "roots": ["3859a534904208ed67c96f522bb3621f7104c21e91fe8cad66a2b43e21b9219e"],
+      "heads": ["31612654fc9c527f6891d921a663730b88651516ed4b16e36b078358fd288b48"],
+      "latest_checkpoint_heads": null,
+      "registers": {
+        "step": {"type": "i64", "value": "2"}
+      },
+      "sets": {}
+    }
+  ],
+  "invalid": [
+    {
+      "file": "invalid/01_truncated_header.velm",
+      "description": "Header truncated to 12 bytes",
+      "sha256": "cbea5433f012b51fa9c1a56481929781f75f348f8dec2957424d628d3b706775",
+      "byte_len": 12,
+      "expected_rust_error": "UnexpectedEof",
+      "strict_precedence": false
+    },
+    {
+      "file": "invalid/02_bad_magic.velm",
+      "description": "Invalid magic bytes (XELM instead of VELM)",
+      "sha256": "866c6a3c25cf9c3c62dcee33a7e48586ef13bcb592aa87e1b24a91f0ab9d00a2",
+      "byte_len": 16,
+      "expected_rust_error": "InvalidMagic",
+      "strict_precedence": false
+    },
+    {
+      "file": "invalid/03_unsupported_version.velm",
+      "description": "Unsupported header version 0x02 with valid header CRC-32",
+      "sha256": "e18bd9c91c86a235761f5dd312d6f11328955164f918fad174d6f56eafc79bc1",
+      "byte_len": 16,
+      "expected_rust_error": "UnsupportedVersion",
+      "strict_precedence": false
+    },
+    {
+      "file": "invalid/04_nonzero_header_flags.velm",
+      "description": "Non-zero header flags byte 0x01 with valid header CRC-32",
+      "sha256": "ad87096491123d64adb125a92c149cad453f2c03a79e0db18360d3f0d332dc59",
+      "byte_len": 16,
+      "expected_rust_error": "UnsupportedFlags",
+      "strict_precedence": false
+    },
+    {
+      "file": "invalid/05_bad_header_crc.velm",
+      "description": "Header CRC-32 mismatch",
+      "sha256": "e85a9e3653ed2dc41dfb7ffd31484b4de0603375c7bfe8840d5eb2cc9e87e8af",
+      "byte_len": 16,
+      "expected_rust_error": "HeaderCrcMismatch",
+      "strict_precedence": false
+    },
+    {
+      "file": "invalid/06_reserved_chunk_type_0x03.velm",
+      "description": "Reserved chunk type 0x03 (METADATA) with valid chunk CRC-32",
+      "sha256": "02b40a28e8ddf49087c2897c48f7628498977d9fd86e2d75a39e425db9821214",
+      "byte_len": 28,
+      "expected_rust_error": "UnsupportedChunkType",
+      "strict_precedence": false
+    },
+    {
+      "file": "invalid/07_unknown_chunk_type_0xfe.velm",
+      "description": "Unknown chunk type 0xFE with valid chunk CRC-32",
+      "sha256": "0c17f177495b391b5747415ab6fe4903cca796dc9027a751621e060bd736a32f",
+      "byte_len": 28,
+      "expected_rust_error": "UnknownChunkType",
+      "strict_precedence": false
+    },
+    {
+      "file": "invalid/08_bad_chunk_crc.velm",
+      "description": "Bit flip inside CHANGE_NODE chunk payload causing CRC-32 mismatch",
+      "sha256": "0091feb1b5510113b1f47401b17d74617b07899c0824d1e6e9d10d4c9aacb93f",
+      "byte_len": 176,
+      "expected_rust_error": "ChunkCrcMismatch",
+      "strict_precedence": false
+    },
+    {
+      "file": "invalid/09_truncated_chunk_payload.velm",
+      "description": "Chunk frame truncated before declared payload_len + CRC-32",
+      "sha256": "17c6a1d2e8e87da3ba8ed036a3c605fb90d3cfc3de767e875e590c33d59cf1fe",
+      "byte_len": 171,
+      "expected_rust_error": "UnexpectedEof",
+      "strict_precedence": false
+    },
+    {
+      "file": "invalid/10_trailing_bytes_in_node_body.velm",
+      "description": "Valid chunk CRC wrapping a CHANGE_NODE body with 1 trailing byte",
+      "sha256": "2ecb4cc11d4d605c23f948fcc0f7c1ee4e199b97df11b178e159bb0c607af7c2",
+      "byte_len": 89,
+      "expected_rust_error": "TrailingBytes",
+      "strict_precedence": false
+    },
+    {
+      "file": "invalid/11_unsorted_or_duplicate_parents.velm",
+      "description": "CHANGE_NODE with unsorted parent hashes and valid chunk CRC-32",
+      "sha256": "4b500d93d1a46460931de8115d864af9cd8b370b7cfa69094396efc3d61d3246",
+      "byte_len": 119,
+      "expected_rust_error": "UnsortedOrDuplicateParents",
+      "strict_precedence": false
+    },
+    {
+      "file": "invalid/12_zero_lamport.velm",
+      "description": "CHANGE_NODE with lamport = 0 and valid chunk CRC-32",
+      "sha256": "061456d1c0decc5d5f82c9d09824216b1506725171b30d83d3b970ee70f3f8fe",
+      "byte_len": 55,
+      "expected_rust_error": "InvalidLamport",
+      "strict_precedence": false
+    },
+    {
+      "file": "invalid/13_invalid_bool_value.velm",
+      "description": "SET_REGISTER with invalid bool byte 0x02 and valid chunk CRC-32",
+      "sha256": "ffbd3ee7c638da96368a3b1c0ed2c09761f8fe74d38ab6907bf1c032a83e2a7f",
+      "byte_len": 61,
+      "expected_rust_error": "InvalidBoolByte",
+      "strict_precedence": false
+    },
+    {
+      "file": "invalid/14_invalid_utf8_key.velm",
+      "description": "DELETE_REGISTER with invalid UTF-8 key bytes and valid chunk CRC-32",
+      "sha256": "4b15f24adc771cb4f8ae6d44b1d1799b89686e27bbdb326ac009a9ad5cb6350b",
+      "byte_len": 60,
+      "expected_rust_error": "InvalidUtf8",
+      "strict_precedence": false
+    },
+    {
+      "file": "invalid/15_empty_key.velm",
+      "description": "Properly framed DELETE_REGISTER with key_len = 0 (followed by a valid op) and valid chunk CRC-32",
+      "sha256": "17f2354ca5e24245c05ebf1349bf02c3900e4eea4c932189b7cd3e6ca29607dd",
+      "byte_len": 64,
+      "expected_rust_error": "EmptyKey",
+      "strict_precedence": false
+    },
+    {
+      "file": "invalid/16_unknown_opcode.velm",
+      "description": "Reserved/unimplemented opcode 0x05 with valid chunk CRC-32",
+      "sha256": "bcecd768caac28245bef4d73d7c132f3c4cecefc1c567067c6b429901c9bfc99",
+      "byte_len": 59,
+      "expected_rust_error": "UnknownOpcode",
+      "strict_precedence": false
+    },
+    {
+      "file": "invalid/17_missing_parent.velm",
+      "description": "CHANGE_NODE referencing a parent hash absent from the file",
+      "sha256": "f78b0eaa3a128044fdbdb38a5387c6a35075dc422f69b6649cc0c9111e2be821",
+      "byte_len": 87,
+      "expected_rust_error": "MissingParent",
+      "strict_precedence": false
+    },
+    {
+      "file": "invalid/18_lamport_equal_parent.velm",
+      "description": "Child node with lamport equal to parent lamport (5 == 5)",
+      "sha256": "f3b6311e70990b66c72a5573d1ccb46f4fad7763dcaef44de3b808a48890aea5",
+      "byte_len": 139,
+      "expected_rust_error": "LamportOrderViolation",
+      "strict_precedence": true
+    },
+    {
+      "file": "invalid/19_lamport_less_than_parent.velm",
+      "description": "Child node with lamport less than parent lamport (3 < 5); must report LamportOrderViolation over MissingParent",
+      "sha256": "c3abcd78ade5c086d59f28893b3ec6642cf387737a1e391e82a5f0b62b18e0e0",
+      "byte_len": 139,
+      "expected_rust_error": "LamportOrderViolation",
+      "strict_precedence": true
+    },
+    {
+      "file": "invalid/20_checkpoint_unsorted_heads.velm",
+      "description": "CHECKPOINT payload with unsorted heads and valid chunk CRC-32",
+      "sha256": "408db0e1e0e46434c3f7b3ccb389dcd8455c45db4af7053af195c8ff443d85ab",
+      "byte_len": 111,
+      "expected_rust_error": "UnsortedOrDuplicateCheckpointHeads",
+      "strict_precedence": false
+    },
+    {
+      "file": "invalid/21_checkpoint_empty_set.velm",
+      "description": "CHECKPOINT payload containing an OR-Set entry with element_count = 0",
+      "sha256": "a917c0de5d75a20f5fd010e0277d22e68f24e056e57ba70b790c3a890e249a32",
+      "byte_len": 255,
+      "expected_rust_error": "EmptyCheckpointSet",
+      "strict_precedence": false
+    },
+    {
+      "file": "invalid/22_checkpoint_empty_heads_nonzero.velm",
+      "description": "CHECKPOINT with heads = [] and non-zero node_count",
+      "sha256": "623072dcf7007b77c479564f6ce79d8495b424c1b97dcfbbfbf647a41a099a23",
+      "byte_len": 47,
+      "expected_rust_error": "CheckpointEmptyHeadsNonZero",
+      "strict_precedence": false
+    },
+    {
+      "file": "invalid/23_checkpoint_missing_head.velm",
+      "description": "CHECKPOINT referencing a head hash missing from the file's DAG",
+      "sha256": "b2ca88067351cfbcd4a1dac429e028d872b1f1148028ad52c431ef18683a8572",
+      "byte_len": 290,
+      "expected_rust_error": "CheckpointMissingHead",
+      "strict_precedence": false
+    },
+    {
+      "file": "invalid/24_checkpoint_non_minimal_heads.velm",
+      "description": "CHECKPOINT listing both a parent and its descendant in heads",
+      "sha256": "13b357fc854f89e476dff8c898d7fb8d9d46bf0c69fe4611a43316884594096a",
+      "byte_len": 322,
+      "expected_rust_error": "CheckpointNonMinimalHeads",
+      "strict_precedence": false
+    },
+    {
+      "file": "invalid/25_checkpoint_mismatch_registers.velm",
+      "description": "CHECKPOINT whose materialized registers do not match the DAG",
+      "sha256": "d9907e75af7f85c6eb224724215a2437270e619058deac7e43abecce701711ec",
+      "byte_len": 294,
+      "expected_rust_error": "CheckpointMismatch(\"registers\")",
+      "strict_precedence": false
+    },
+    {
+      "file": "invalid/26_checkpoint_mismatch_sets.velm",
+      "description": "CHECKPOINT whose materialized OR-Sets do not match the DAG",
+      "sha256": "9802cb19b7628b73f1ac3932c66cd1269327eb7062ff9047ba327988bbe15726",
+      "byte_len": 303,
+      "expected_rust_error": "CheckpointMismatch(\"sets\")",
+      "strict_precedence": false
+    }
+  ]
+}
