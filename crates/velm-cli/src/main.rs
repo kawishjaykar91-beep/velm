@@ -2,12 +2,18 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
+use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use velm_core::{ActorId, DiffEntry, FORMAT_VERSION, NodeHash, Op, Value, VelmDoc, sha256};
+use velm_core::{
+    ActorId, DiffEntry, FORMAT_VERSION, NodeHash, Op, Value, VelmDoc, sha256, verify_velm_bytes,
+    verify_velm_bytes_with_limit,
+};
 
 const VERSION_BANNER: &str = "velm 0.1.0-dev";
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn usage() -> String {
     format!(
@@ -23,6 +29,7 @@ Usage:
   velm diff <file_a> <file_b>
   velm diff <path> --from <prefix_a> --to <prefix_b>
   velm inspect <path>
+  velm verify <path> [--max-chunk-bytes <n>]
   velm merge <file_a> <file_b> -o <output>
 
 Options:
@@ -71,6 +78,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "history" => cmd_history(&args[1..]),
         "diff" => cmd_diff(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
+        "verify" => cmd_verify(&args[1..]),
         "merge" => cmd_merge(&args[1..]),
         other => Err(format!(
             "unknown command `{other}` (run with --help for usage)"
@@ -99,6 +107,7 @@ fn cmd_create(args: &[String]) -> Result<(), String> {
             }
         })?;
     file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
         .map_err(|e| format!("failed to write `{path}`: {e}"))?;
     Ok(())
 }
@@ -484,6 +493,69 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_verify(args: &[String]) -> Result<(), String> {
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut max_chunk_bytes: Option<u32> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--max-chunk-bytes" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --max-chunk-bytes".to_owned())?;
+                let parsed = raw.parse::<u32>().map_err(|_| {
+                    format!("invalid --max-chunk-bytes value `{raw}` (expected integer >= 1)")
+                })?;
+                if parsed == 0 {
+                    return Err("invalid --max-chunk-bytes value `0` (must be >= 1)".to_owned());
+                }
+                max_chunk_bytes = Some(parsed);
+            }
+            s if s.starts_with("--") => {
+                return Err(format!("unknown option `{s}` for `verify`"));
+            }
+            s => positionals.push(s),
+        }
+        i += 1;
+    }
+
+    if positionals.len() != 1 {
+        return Err("usage: velm verify <path> [--max-chunk-bytes <n>]".to_owned());
+    }
+
+    let path = positionals[0];
+    let bytes = fs::read(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
+    let report = match max_chunk_bytes {
+        Some(limit) => verify_velm_bytes_with_limit(&bytes, limit),
+        None => verify_velm_bytes(&bytes),
+    }
+    .map_err(|e| format!("verification failed for `{path}`: {e}"))?;
+
+    println!("status: OK");
+    println!("file: {path}");
+    println!("size: {} bytes", report.byte_len);
+    println!(
+        "format: v{} (flags: {:#04x})",
+        report.header.version, report.header.flags
+    );
+    println!(
+        "chunks: {} (unique nodes: {}, duplicates: {})",
+        report.chunk_count, report.unique_node_count, report.duplicate_node_count
+    );
+    println!(
+        "ops: {}, active keys: {}, max lamport: {}",
+        report.total_ops, report.active_key_count, report.max_lamport
+    );
+    println!(
+        "roots: {}, heads: {}",
+        report.roots.len(),
+        report.heads.len()
+    );
+    Ok(())
+}
+
 fn cmd_merge(args: &[String]) -> Result<(), String> {
     let mut positionals: Vec<&str> = Vec::new();
     let mut output: Option<&str> = None;
@@ -539,7 +611,65 @@ fn save_doc(path: &str, doc: &VelmDoc) -> Result<(), String> {
     let bytes = doc
         .to_bytes()
         .map_err(|e| format!("failed to encode document: {e}"))?;
-    fs::write(path, bytes).map_err(|e| format!("failed to write `{path}`: {e}"))
+    write_file_atomic(Path::new(path), &bytes)
+}
+
+fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if !parent.is_dir() {
+        return Err(format!(
+            "parent directory does not exist: `{}`",
+            parent.display()
+        ));
+    }
+
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("target path has no file name: `{}`", path.display()))?
+        .to_string_lossy();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".{file_name}.velm.tmp.{}.{nanos}.{seq}",
+        std::process::id()
+    ));
+
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp_path)
+        .map_err(|e| {
+            format!(
+                "failed to create temporary file `{}`: {e}",
+                tmp_path.display()
+            )
+        })?;
+
+    let write_res = file.write_all(data).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to write temporary file `{}`: {e}",
+            tmp_path.display()
+        ));
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to replace `{}` atomically: {e}",
+            path.display()
+        ));
+    }
+
+    Ok(())
 }
 
 fn parse_value(value_type: &str, raw: Option<&str>) -> Result<Value, String> {

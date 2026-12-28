@@ -70,6 +70,7 @@ fn version_and_help_flags() {
     assert!(help.contains("velm history <path> [--limit <n>] [--reverse]"));
     assert!(help.contains("velm diff <file_a> <file_b>"));
     assert!(help.contains("velm diff <path> --from <prefix_a> --to <prefix_b>"));
+    assert!(help.contains("velm verify <path> [--max-chunk-bytes <n>]"));
     assert!(help.contains("velm merge <file_a> <file_b> -o <output>"));
     assert!(help.contains("--type null"));
     assert!(!help.contains("velm-cli"));
@@ -510,4 +511,142 @@ fn diff_files_and_diff_nodes_cover_all_change_types() {
     let missing_to = run_cli(&["diff", merged_s, "--from", &ha.trim()[..10]]);
     assert!(!missing_to.status.success());
     assert!(String::from_utf8_lossy(&missing_to.stderr).contains("usage: velm diff"));
+}
+
+#[test]
+fn verify_empty_forked_merged_and_corrupt() {
+    let tmp = TempDir::new("verify");
+    let empty = tmp.file("empty.velm");
+    let base = tmp.file("base.velm");
+    let alice = tmp.file("alice.velm");
+    let bob = tmp.file("bob.velm");
+    let merged = tmp.file("merged.velm");
+    let corrupt = tmp.file("corrupt.velm");
+
+    let empty_s = empty.to_str().unwrap();
+    let base_s = base.to_str().unwrap();
+    let alice_s = alice.to_str().unwrap();
+    let bob_s = bob.to_str().unwrap();
+    let merged_s = merged.to_str().unwrap();
+    let corrupt_s = corrupt.to_str().unwrap();
+
+    // Empty file report.
+    assert_ok(&["create", empty_s]);
+    let empty_report = assert_ok(&["verify", empty_s]);
+    assert!(empty_report.contains("status: OK"));
+    assert!(empty_report.contains("size: 16 bytes"));
+    assert!(empty_report.contains("format: v1 (flags: 0x00)"));
+    assert!(empty_report.contains("chunks: 0 (unique nodes: 0, duplicates: 0)"));
+    assert!(empty_report.contains("ops: 0, active keys: 0, max lamport: 0"));
+    assert!(empty_report.contains("roots: 0, heads: 0"));
+
+    // Multi-actor forked + merged file with overwrite and delete.
+    assert_ok(&["create", base_s]);
+    assert_ok(&[
+        "set",
+        base_s,
+        "title",
+        "v1",
+        "--actor",
+        "01010101010101010101010101010101",
+    ]);
+    assert_ok(&[
+        "set",
+        base_s,
+        "temp",
+        "drop",
+        "--actor",
+        "01010101010101010101010101010101",
+    ]);
+
+    fs::copy(&base, &alice).unwrap();
+    fs::copy(&base, &bob).unwrap();
+    assert_ok(&[
+        "set",
+        alice_s,
+        "title",
+        "alice",
+        "--actor",
+        "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+    ]);
+    assert_ok(&[
+        "del",
+        alice_s,
+        "temp",
+        "--actor",
+        "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+    ]);
+    assert_ok(&[
+        "set",
+        bob_s,
+        "note",
+        "hello",
+        "--actor",
+        "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+    ]);
+    assert_ok(&["merge", alice_s, bob_s, "-o", merged_s]);
+
+    let merged_bytes = fs::read(&merged).unwrap();
+    let report = assert_ok(&["verify", merged_s]);
+    assert!(report.contains("status: OK"));
+    assert!(report.contains(&format!("size: {} bytes", merged_bytes.len())));
+    assert!(report.contains("format: v1 (flags: 0x00)"));
+    assert!(report.contains("chunks: 5 (unique nodes: 5, duplicates: 0)"));
+    assert!(report.contains("ops: 5, active keys: 2, max lamport: 4"));
+    assert!(report.contains("roots: 1, heads: 2"));
+
+    // Flip a single byte inside a chunk payload and confirm verify fails.
+    let mut bad = merged_bytes;
+    let mid = bad.len() / 2;
+    bad[mid] ^= 0x01;
+    fs::write(&corrupt, bad).unwrap();
+    let fail = run_cli(&["verify", corrupt_s]);
+    assert!(!fail.status.success());
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    assert!(
+        stderr.contains("verification failed"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn verify_max_chunk_bytes_and_atomic_write_hygiene() {
+    let tmp = TempDir::new("atomic");
+    let doc = tmp.file("doc.velm");
+    let other = tmp.file("other.velm");
+    let merged = tmp.file("merged.velm");
+
+    let doc_s = doc.to_str().unwrap();
+    let other_s = other.to_str().unwrap();
+    let merged_s = merged.to_str().unwrap();
+
+    assert_ok(&["create", doc_s]);
+    assert_ok(&["set", doc_s, "k1", "hello world"]);
+    assert_ok(&["set", doc_s, "k2", "temp"]);
+    assert_ok(&["del", doc_s, "k2"]);
+
+    assert_ok(&["create", other_s]);
+    assert_ok(&["set", other_s, "k3", "42", "--type", "i64"]);
+    assert_ok(&["merge", doc_s, other_s, "-o", merged_s]);
+
+    // No stray temporary files should remain anywhere in the target directory.
+    let stray: Vec<String> = fs::read_dir(&tmp.path)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp"))
+        .collect();
+    assert!(stray.is_empty(), "found stray temp files: {stray:?}");
+
+    // Generous limit passes; small limit fails with ChunkTooLarge; 0 rejected.
+    let ok = assert_ok(&["verify", merged_s, "--max-chunk-bytes", "1024"]);
+    assert!(ok.contains("status: OK"));
+
+    let too_small = run_cli(&["verify", merged_s, "--max-chunk-bytes", "16"]);
+    assert!(!too_small.status.success());
+    assert!(String::from_utf8_lossy(&too_small.stderr).contains("exceeds maximum"));
+
+    let zero = run_cli(&["verify", merged_s, "--max-chunk-bytes", "0"]);
+    assert!(!zero.status.success());
+    assert!(String::from_utf8_lossy(&zero.stderr).contains("must be >= 1"));
 }
