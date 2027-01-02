@@ -128,3 +128,11 @@ Licensed under either of
 - MIT license ([LICENSE-MIT](LICENSE-MIT))
 
 at your option (`MIT OR Apache-2.0`).
+
+<br/>
+
+<p align="center">
+  <img src="https://capsule-render.vercel.app/api?type=waving&color=0:F97316,100:DC2626&height=110&section=footer" width="100%" alt="footer banner" />
+</p>
+
+<p align="center"><sub>made with &lt;3 by kawish · thanks for stopping by</sub></p>
